@@ -5,8 +5,7 @@
 //! xclip 调用是薄封装，靠手动/真机验证。`files_hash` 供轮询去重，避免同一次
 //! 复制重复发 FILE_OFFER。
 //!
-//! ⚠️ 待真机验证：dde-kwin(Wayland) 下文件管理器复制的 uri-list 能否被 xclip
-//! （X11/Xwayland）读到；若读不到需后续补 `wl-paste -t text/uri-list` 路径。
+//! 先走 `wl-paste`（Wayland 剪贴板）再走 xclip，原因见 [`read_clipboard_files`]。
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -78,7 +77,29 @@ fn xclip(args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// 若当前 CLIPBOARD 提供 `text/uri-list`，返回解析出的本地路径；否则 `None`。
+///
+/// 先查 Wayland 剪贴板（wl-paste），再查 X11（xclip）：deepin V25（treeland）上后台 xclip
+/// 没有键盘焦点，读 Xwayland 剪贴板会被 wlroots 拒绝，文件管理器（Wayland 应用）复制的
+/// uri-list 只能经 wl-paste 拿到；dde-kwin 上 X11 应用的复制不会桥接到 Wayland，仍需 xclip。
 pub fn read_clipboard_files() -> Option<Vec<PathBuf>> {
+    read_wayland_files().or_else(read_x11_files)
+}
+
+fn read_wayland_files() -> Option<Vec<PathBuf>> {
+    let types = crate::clipboard_text::wayland_clipboard_types()?;
+    if !types.iter().any(|t| t == "text/uri-list") {
+        return None;
+    }
+    let uri = crate::clipboard_text::unix_try_read("wl-paste", &["-t", "text/uri-list"])?;
+    let paths = parse_uri_list(&uri);
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+fn read_x11_files() -> Option<Vec<PathBuf>> {
     let targets = xclip(&["-selection", "clipboard", "-t", "TARGETS", "-o"])?;
     let targets = String::from_utf8_lossy(&targets);
     if !targets.lines().any(|l| l.trim() == "text/uri-list") {

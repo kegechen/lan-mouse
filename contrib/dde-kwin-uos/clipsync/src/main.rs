@@ -191,6 +191,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         last_seen = Some(h);
                         let _ = clip_tx.send(Some(item));
                     }
+                } else {
+                    // 剪贴板变成空 / 图片 / 文件：清掉记录，之后再复制同一段文本也要重新同步
+                    // （否则「复制 abc → 复制文件 → 再复制 abc」第二次 abc 不会发出去）
+                    last_seen = None;
                 }
                 sleep(Duration::from_millis(poll_ms)).await;
             }
@@ -297,6 +301,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             let _ = file_offer_tx.send(Some(built.manifest));
                         }
+                    } else {
+                        // 剪贴板里已不是文件：清掉记录，之后再复制同一批文件要重新发 offer
+                        last_files_hash = None;
                     }
                     sleep(Duration::from_millis(500)).await;
                 }
@@ -444,6 +451,8 @@ async fn handle_connection(
                     // 0x01 文本：写本地剪贴板（原有路径，行为不变）
                     0x01 => match ClipboardItem::from_frame(type_byte, payload) {
                         Ok(item) => {
+                            // 先规范换行再算 hash：本地写入后轮询读回的就是这个形态
+                            let item = item.canonical();
                             let h = item.hash();
                             *last_hash.lock().unwrap() = Some(h);
                             if let Err(e) = write_local_clipboard(&item) {
