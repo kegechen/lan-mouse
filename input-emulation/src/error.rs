@@ -60,6 +60,9 @@ pub enum EmulationCreationError {
     #[cfg(all(unix, feature = "uinput", not(target_os = "macos")))]
     #[error("uinput backend: `{0}`")]
     Uinput(#[from] UinputEmulationCreationError),
+    #[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+    #[error("treeland backend: `{0}`")]
+    Treeland(#[from] TreelandEmulationCreationError),
     #[cfg(target_os = "macos")]
     #[error("macos: `{0}`")]
     MacOs(#[from] MacOSEmulationCreationError),
@@ -157,6 +160,27 @@ pub enum X11EmulationCreationError {
 pub enum UinputEmulationCreationError {
     #[error("uinput error: {0}")]
     Uinput(#[from] uinput::Error),
+}
+
+#[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+#[derive(Debug, Error)]
+pub enum TreelandEmulationCreationError {
+    #[error("not a treeland session (compositor exposes no treeland_* globals)")]
+    NotTreeland,
+    #[error("compositor sent no keyboard keymap")]
+    NoKeymap,
+    #[error(transparent)]
+    Connect(#[from] ConnectError),
+    #[error(transparent)]
+    Global(#[from] GlobalError),
+    #[error(transparent)]
+    Bind(#[from] WaylandBindError),
+    #[error(transparent)]
+    Dispatch(#[from] DispatchError),
+    #[error(transparent)]
+    Wayland(#[from] WaylandError),
+    #[error(transparent)]
+    Uinput(#[from] UinputEmulationCreationError),
 }
 
 #[cfg(target_os = "macos")]

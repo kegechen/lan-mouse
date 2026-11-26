@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="treeland_keyboard_state_notify_unstable_v1">
+    <copyright><![CDATA[
+    SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
+    SPDX-License-Identifier: MIT
+    ]]></copyright>
+    <!--
+      Vendored from treeland-protocols 0.7.0 (deepin V25, treeland 0.11)
+      /usr/share/treeland-protocols/treeland-keyboard-state-notify-unstable-v1.xml
+
+      Trimmed for lan-mouse: descriptions dropped and the bitfield enums removed
+      (args carry plain uint), so wayland-scanner does not need the `bitflags` crate.
+      Wire format is unchanged.
+
+      modifier bits : caps_lock = 1, num_lock = 2
+      watch_flag    : locked = 1, unlocked = 2
+      modifier_state: unlocked = 0, locked = 1
+    -->
+    <interface name="treeland_keyboard_state_notify_manager_v1" version="1">
+        <request name="destroy" type="destructor"/>
+        <request name="get_keyboard_state_watcher">
+            <arg name="id" type="new_id" interface="treeland_keyboard_state_watcher_v1"/>
+            <arg name="seat" type="object" interface="wl_seat" allow-null="true"/>
+        </request>
+    </interface>
+
+    <interface name="treeland_keyboard_state_watcher_v1" version="1">
+        <request name="destroy" type="destructor"/>
+        <request name="set_modifiers">
+            <arg name="modifiers" type="uint"/>
+        </request>
+        <request name="set_flags">
+            <arg name="flags" type="uint"/>
+        </request>
+        <request name="apply"/>
+        <event name="current_state">
+            <arg name="modifier" type="uint"/>
+            <arg name="state" type="uint"/>
+        </event>
+        <event name="state_changed">
+            <arg name="modifier" type="uint"/>
+            <arg name="state" type="uint"/>
+        </event>
+    </interface>
+</protocol>

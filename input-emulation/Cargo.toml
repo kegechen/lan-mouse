@@ -43,6 +43,8 @@ ashpd = { version = "0.10", default-features = false, features = [
 ], optional = true }
 reis = { version = "0.4", features = ["tokio"], optional = true }
 uinput = { version = "0.1", optional = true }
+# treeland 私有协议（treeland_keyboard_state_notify）客户端代码生成
+wayland-scanner = { version = "0.31.5", optional = true }
 
 [target.'cfg(target_os="macos")'.dependencies]
 bitflags = "2.6.0"
@@ -72,3 +74,5 @@ x11 = ["dep:x11"]
 remote_desktop_portal = ["dep:ashpd"]
 libei = ["dep:reis", "dep:ashpd"]
 uinput = ["dep:uinput"]
+# deepin V25 treeland：键盘走 zwp_virtual_keyboard_v1，指针走 uinput（treeland 无 virtual-pointer 协议）
+treeland = ["wlroots", "uinput", "dep:wayland-scanner"]

@@ -26,6 +26,10 @@ mod libei;
 #[cfg(all(unix, feature = "uinput", not(target_os = "macos")))]
 mod uinput;
 
+/// treeland（deepin V25）：键盘 virtual-keyboard 协议 + 指针 uinput
+#[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+mod treeland;
+
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -37,6 +41,8 @@ pub type EmulationHandle = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
+    #[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+    Treeland,
     #[cfg(all(unix, feature = "uinput", not(target_os = "macos")))]
     Uinput,
     #[cfg(all(unix, feature = "wlroots", not(target_os = "macos")))]
@@ -57,6 +63,8 @@ pub enum Backend {
 impl Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+            Backend::Treeland => write!(f, "treeland"),
             #[cfg(all(unix, feature = "uinput", not(target_os = "macos")))]
             Backend::Uinput => write!(f, "uinput"),
             #[cfg(all(unix, feature = "wlroots", not(target_os = "macos")))]
@@ -85,6 +93,8 @@ pub struct InputEmulation {
 impl InputEmulation {
     async fn with_backend(backend: Backend) -> Result<InputEmulation, EmulationCreationError> {
         let emulation: Box<dyn Emulation> = match backend {
+            #[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+            Backend::Treeland => Box::new(treeland::TreelandEmulation::new()?),
             #[cfg(all(unix, feature = "uinput", not(target_os = "macos")))]
             Backend::Uinput => Box::new(uinput::UinputEmulation::new()?),
             #[cfg(all(unix, feature = "wlroots", not(target_os = "macos")))]
@@ -118,6 +128,9 @@ impl InputEmulation {
         }
 
         for backend in [
+            // 非 treeland 会话（无 treeland_* 全局 / 无 WAYLAND_DISPLAY）秒失败，落到 uinput
+            #[cfg(all(unix, feature = "treeland", not(target_os = "macos")))]
+            Backend::Treeland,
             #[cfg(all(unix, feature = "uinput", not(target_os = "macos")))]
             Backend::Uinput,
             #[cfg(all(unix, feature = "wlroots", not(target_os = "macos")))]
