@@ -16,6 +16,13 @@ use crate::error::{EmulationError, UinputEmulationCreationError};
 
 use super::{Emulation, EmulationHandle};
 
+/// uinput 设备名。**不能含 "mouse" / "touchpad" / "keyboard"（大小写不敏感）**：
+/// treeland 0.11（deepin V25）`SeatManager::assignDevice` 按设备名过滤"类型不符"的设备——
+/// 名字含 Mouse/Touchpad 的 Keyboard 设备、含 Keyboard 的 Pointer 设备直接丢弃
+/// （日志 `Device type mismatch - ignoring`）。本设备同时具备指针+键盘能力，wlroots 会拆成
+/// 两个 input device 上报；旧名 "lan-mouse-uinput" 导致键盘那一半被丢、远端键盘完全无效。
+const DEVICE_NAME: &str = "lan-kvm-uinput";
+
 // raw evdev codes
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
@@ -49,7 +56,7 @@ impl UinputEmulation {
             }
         };
         let device = builder
-            .name("lan-mouse-uinput")?
+            .name(DEVICE_NAME)?
             .event(controller::Mouse::Left)?
             .event(controller::Mouse::Right)?
             .event(controller::Mouse::Middle)?
@@ -66,7 +73,7 @@ impl UinputEmulation {
             .create()?;
         // give udev a moment to enumerate the new device before the first event
         std::thread::sleep(std::time::Duration::from_millis(200));
-        log::info!("uinput emulation device created: lan-mouse-uinput");
+        log::info!("uinput emulation device created: {DEVICE_NAME}");
         Ok(Self { device })
     }
 
