@@ -117,11 +117,13 @@ D:\tools\lan-mouse\
 │   ├── lan-mouse.exe                 # patched Windows binary
 │   └── clipsync.exe                  # 剪贴板同步 daemon
 └── patches\
-    ├── uinput.rs                     # UOS 端 emulation backend
+    ├── uinput.rs                     # UOS 端 emulation backend（指针 + 键盘兜底）
+    ├── treeland.rs                   # V25 treeland 后端（键盘走 virtual-keyboard 协议）
+    ├── treeland-keyboard-state-notify-unstable-v1.xml  # treeland 锁定键状态协议（input-emulation/protocols/）
     ├── lib.rs                        # input-emulation/src/lib.rs
     ├── error.rs                      # input-emulation/src/error.rs
-    ├── input-emulation-Cargo.toml    # 加 uinput feature
-    ├── root-Cargo.toml               # 加 uinput_emulation feature
+    ├── input-emulation-Cargo.toml    # 加 uinput / treeland feature
+    ├── root-Cargo.toml               # 加 uinput_emulation / treeland_emulation feature
     └── windows-capture.rs            # Windows 端 sticky corners + V 形 indicator
 
 D:\src\
@@ -150,7 +152,11 @@ D:\src\
 4. UOS 上 `cargo install --path . --force`，Windows 上 `cargo build --release` + 重新部署
 
 **Linux 端实现**：write 同时调 `xclip`（X11 selection）+ `wl-copy`（Wayland clipboard），让 X
-应用和 Wayland 应用都能粘贴；read 优先 `wl-paste`，fallback `xclip`。
+应用和 Wayland 应用都能粘贴；read 优先 `wl-paste`（先 `--list-types`，明确挑文本类型，免得读到图片），
+fallback `xclip`。剪贴板里有 `text/uri-list`（复制的是文件）时文本侧跳过，交给文件同步。
+
+**换行符**：线上统一用 LF。Windows 读剪贴板时 CRLF→LF、写剪贴板时 LF→CRLF；两端收到的文本先规范成
+LF 再写入（否则 Windows 复制的多行文本粘进 Linux 终端会多出 `\r`，编辑器里显示 `^M`）。
 
 ### ⚠️ UOS Wayland 应用复制 → Windows 的限制
 
@@ -195,11 +201,31 @@ export QT_QPA_PLATFORM=xcb
 clipsync 写 UOS 时同时调 `xclip` + `wl-copy`，X 应用和 Wayland 应用都能粘贴。Win → UOS 全部
 work，无需额外配置。
 
+### deepin V25（treeland）
+
+treeland 是 wlroots 系合成器，支持 `zwlr_data_control_manager_v1` / `ext_data_control_manager_v1`，
+后台的 `wl-paste` / `wl-copy` **不需要键盘焦点**就能读写剪贴板，上面 dde-kwin 的单向限制不存在，
+双向都能直接用。需要满足两点（`connect.ps1` 已自动处理）：
+
+- **装 `xclip` + `wl-clipboard`**：V25 默认都不装，缺了 clipsync 日志会报
+  `spawn xclip/wl-copy: No such file or directory`。`connect.ps1` 检测到缺失时，若已记住该远端
+  sudo 密码会自动 `apt-get install`，否则打印手动命令；`-Rebuild` 也会装。
+- **图形会话环境变量不能写死**：V25 用户会话是 `WAYLAND_DISPLAY=treeland.socket`、`DISPLAY=:1`、
+  `XAUTHORITY=/run/user/<uid>/treeland-xauthority`（`:0` 是登录界面 dde 用户的 Xwayland，连上去读
+  不到用户剪贴板）。`connect.ps1` 启动 clipsync 前会从 `systemctl --user show-environment` /
+  用户图形进程的 environ 探测真实值，输出 `远端图形会话: ...` 一行可核对。
+
+treeland 的 Wayland ↔ Xwayland 剪贴板桥接本身是通的（X11 应用复制 → `wl-paste` 读得到；Wayland 应用
+复制 → 有焦点的 X11 应用能粘贴），但 wlroots 拒绝**没有焦点的 X11 客户端**读剪贴板：后台的
+`xclip -o` 一律报 `Error: target ... not available`。所以 V25 上读剪贴板只能靠 `wl-paste`：文本同步本来就
+优先 `wl-paste`；文件复制检测（文件管理器复制 → Windows 粘贴）也已改为先查 `wl-paste -t text/uri-list`、
+再查 `xclip`。排查时别用 `xclip -o` 判断"剪贴板是空的"。
+
 ---
 
 ## 远端（Linux）现状
 
-- `~/.cargo/bin/lan-mouse` — patched binary（uinput emulation backend）
+- `~/.cargo/bin/lan-mouse` — patched binary（emulation backend：treeland 会话用 `treeland`，其余 `uinput`）
 - `~/.config/lan-mouse/config.toml` — 邻居配置
 - `/etc/udev/rules.d/99-uinput-input-group.rules` — `/dev/uinput` 给 input 组 660
 - `/etc/NetworkManager/conf.d/wifi-powersave-off.conf` — 关闭 WiFi 省电
@@ -259,6 +285,46 @@ ssh uos@192.168.137.27 'stat -c %a:%U:%G /dev/uinput'
 ```
 
 如果不是 `660:root:input`，重跑 `.\connect.ps1 -Rebuild` 会自动修。
+
+### 鼠标能用、键盘完全无效（deepin V25 / treeland）
+
+treeland 0.11 按**设备名**过滤"类型不符"的输入设备：名字含 `Mouse`/`Touchpad`（不分大小写）的
+键盘设备、名字含 `Keyboard` 的指针设备会被直接丢弃。旧版 uinput 设备名 `lan-mouse-uinput` 同时带
+键盘能力，键盘那一半就被丢了。远端系统日志可见：
+
+```bash
+journalctl -b | grep 'Device type mismatch'
+# treeland[...]: Device type mismatch - ignoring: "lan-mouse-uinput"
+```
+
+现已改名为 `lan-kvm-uinput`。旧远端执行 `.\connect.ps1 -Rebuild` 重编即可；验证：
+
+```bash
+grep -A1 'lan-kvm-uinput' /proc/bus/input/devices   # 设备存在
+journalctl -b | grep 'Device type mismatch'         # 不应再出现 lan-kvm-uinput
+```
+
+### treeland 后端：键盘走 Wayland 协议（V25 默认）
+
+`-Rebuild` 编出的 binary 带 `treeland_emulation` feature，在 treeland 会话里自动选用
+`treeland` 后端（daemon 日志 `using emulation backend: treeland`，`connect.ps1` 显示
+`treeland backend 启动`）：
+
+| 输入 | 走法 | 说明 |
+|------|------|------|
+| 键盘 | `zwp_virtual_keyboard_v1` 协议 | waylib 直接把 virtual keyboard 挂到 seat，不经过上面的设备名过滤；照常经过 treeland 快捷键与 fcitx 输入法 |
+| CapsLock/NumLock | treeland 私有协议 `treeland_keyboard_state_notify_v1` | virtual keyboard 的锁定状态独立于物理键盘；启动时同步会话当前状态（否则 NumLock 默认关、小键盘打出方向键），之后物理键盘切换也会跟随 |
+| 鼠标 | uinput（`lan-kvm-uinput`） | treeland 0.11 **没有** `zwlr_virtual_pointer_manager_v1`，指针只能走 uinput |
+
+- 依赖 daemon 环境里有 `WAYLAND_DISPLAY`：`connect.ps1` 启动 daemon 前会 export 探测到的会话环境；
+  拿不到（或非 treeland 会话，如 V20 dde-kwin）时自动退回纯 `uinput` 后端，键盘照样能用。
+- treeland 重启 / 注销重登导致 Wayland 连接断开时，键盘临时退回 uinput，空闲时每 5 秒尝试重连。
+- 想强制某个后端：UOS 的 `~/.config/lan-mouse/config.toml` 顶层加 `emulation_backend = "uinput"`
+  （或 `"treeland"`）。注意 `connect.ps1` 每次会重写该文件，手动加的配置需重新加。
+- 键盘注入自测：先在 UOS 上点开一个输入框，再在会话环境里执行
+  `LAN_MOUSE_TEST_KEYS=38,30,49 lan-mouse --test-emulation --emulation-backend treeland`，
+  会把这些 evdev 键码依次敲进**当前焦点窗口**（`+N` 只按下、`-N` 只松开，如 Shift+A 写 `+42,30,-42`），
+  上例应输出 `lan`。
 
 ### WiFi 频繁断流
 

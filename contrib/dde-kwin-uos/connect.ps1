@@ -678,11 +678,21 @@ function Get-SourceTarball {
     foreach ($repo in $repos) {
         if (-not (Test-Path -LiteralPath (Join-Path $repo '.git'))) { continue }
         Remove-Item -LiteralPath $tarball -ErrorAction SilentlyContinue
-        $ref = (& git -C $repo stash create 2>$null | Out-String).Trim()
-        $label = if ($ref) { 'HEAD + 未提交改动' } else { 'HEAD' }
-        if (-not $ref) { $ref = 'HEAD' }
-        & git -C $repo archive --format=tar.gz -o $tarball $ref 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tarball)) {
+        # PS 5.1 + $ErrorActionPreference='Stop' 下，原生命令往 stderr 写任何东西（哪怕 2>$null）都会
+        # 变成终止错误。autocrlf=true 时工作区只要有 LF 改动，git 就打 "LF will be replaced by CRLF"
+        # 警告 → -Rebuild 直接中断。git 调用期间降为 Continue，并关掉 safecrlf 警告。
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $ref = (& git -c core.safecrlf=false -C $repo stash create 2>$null | Out-String).Trim()
+            $label = if ($ref) { 'HEAD + 未提交改动' } else { 'HEAD' }
+            if (-not $ref) { $ref = 'HEAD' }
+            & git -c core.safecrlf=false -C $repo archive --format=tar.gz -o $tarball $ref 2>&1 | Out-Null
+            $archiveOk = ($LASTEXITCODE -eq 0)
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($archiveOk -and (Test-Path -LiteralPath $tarball)) {
             Write-Sub "打包源码树 $repo ($label)..."
             return $tarball
         }
@@ -775,7 +785,9 @@ echo "[3/8] apt deps"
 # 逐个装、失败不中止：UOS 专业版未激活时官方源对部分包返回 401 Unauthorized（实测 libudev-dev），
 # 整条 apt-get 失败会让 set -e 直接 abort。缺 libudev-dev 时 install-user.sh 会用系统
 # libudev.so.1 生成 pkg-config shim 兜底；真缺 gcc 等硬依赖会在 cargo 编译阶段报错。
-for PKG in build-essential pkg-config libudev-dev libxkbcommon-dev; do
+# xclip / wl-clipboard: clipsync 运行时读写剪贴板（X11/Xwayland + Wayland data-control）；
+#   deepin V25 默认都不装，缺了剪贴板同步整个失效（spawn xclip/wl-copy: No such file or directory）。
+for PKG in build-essential pkg-config libudev-dev libxkbcommon-dev xclip wl-clipboard; do
     if dpkg -s "$PKG" >/dev/null 2>&1; then continue; fi
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$PKG" 2>&1 | tail -3 \
         || true
@@ -858,7 +870,8 @@ if ! pkg-config --exists libudev 2>/dev/null; then
     fi
 fi
 cd "$HOME/src/lan-mouse"
-cargo install --locked --path . --no-default-features --features uinput_emulation --force
+# treeland_emulation：deepin V25 上键盘走 virtual-keyboard 协议；非 treeland 会话运行时自动退回 uinput
+cargo install --locked --path . --no-default-features --features uinput_emulation,treeland_emulation --force
 
 echo "[8/8] deploy uos config"
 mkdir -p "$HOME/.config/lan-mouse"
@@ -882,13 +895,22 @@ ls -la "$HOME/.cargo/bin/lan-mouse"
 
     Write-Step "执行远端安装（约 2-4 分钟）"
     $combined = $SudoPass + "`n"
-    $combined | & ssh.exe $script:ResolvedTarget "sudo -S -p '' bash /tmp/install.sh" 2>&1 | ForEach-Object {
-        if     ($_ -match 'BUILD_DONE')             { Write-OK "编译完成，binary 已就位" }
-        elseif ($_ -match '^\[\d/8\]')              { Write-Sub $_ }
-        elseif ($_ -match 'Compiling lan-mouse ')   { Write-Sub "    -> 链接最终 binary..." }
-        elseif ($_ -match 'error\[E|error: failed') { Write-Err2 $_ }
-        elseif ($_ -match '验证成功')                { } # silence sudo cn-locale prompt confirmation
-        else { Write-Sub $_ }
+    # cargo 的 Compiling/Installing 进度全走 stderr；PS 5.1 + EAP=Stop 下 2>&1 合流的第一行 stderr
+    # 就会变成终止错误、把 ssh 连同远端编译一起掐断。合流期间降为 Continue（pwsh 7 无此问题）。
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $combined | & ssh.exe $script:ResolvedTarget "sudo -S -p '' bash /tmp/install.sh" 2>&1 | ForEach-Object {
+            $line = "$_"
+            if     ($line -match 'BUILD_DONE')             { Write-OK "编译完成，binary 已就位" }
+            elseif ($line -match '^\[\d/8\]')              { Write-Sub $line }
+            elseif ($line -match 'Compiling lan-mouse ')   { Write-Sub "    -> 链接最终 binary..." }
+            elseif ($line -match 'error\[E|error: failed') { Write-Err2 $line }
+            elseif ($line -match '验证成功')                { } # silence sudo cn-locale prompt confirmation
+            else { Write-Sub $line }
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
     if ($LASTEXITCODE -ne 0) {
         Write-Err2 "远端安装失败（exit $LASTEXITCODE）"
@@ -897,6 +919,66 @@ ls -la "$HOME/.cargo/bin/lan-mouse"
 }
 
 # ---------- start remote daemon ----------
+# 远端图形会话环境探测（bash 片段，lan-mouse daemon 与 clipsync 共用）。
+# WAYLAND_DISPLAY/DISPLAY/XAUTHORITY 必须显式 export（ssh non-interactive 不继承图形 session），
+# 且各桌面取值不同，不能写死：
+#   dde-kwin (V20) : wayland-0      / :0 / ~/.Xauthority
+#   treeland (V25) : treeland.socket / :1 / /run/user/<uid>/treeland-xauthority
+#                    （V25 的 :0 是登录界面 dde 用户的 Xwayland，连上去读不到用户剪贴板）
+# 依次取 systemd --user 环境 → 本用户图形进程的 environ → 旧默认值。
+# lan-mouse 的 treeland 后端（键盘走 zwp_virtual_keyboard_v1）也要靠 WAYLAND_DISPLAY 连 compositor。
+$script:SessionEnvDetect = @'
+UID_NUM=$(id -u)
+export XDG_RUNTIME_DIR="/run/user/$UID_NUM"
+session_env() {
+    v=$(systemctl --user show-environment 2>/dev/null | sed -n "s/^$1=//p" | head -1)
+    if [ -z "$v" ]; then
+        for p in $(pgrep -u "$UID_NUM" -f 'dde-clipboard|dde-shell|dde-dock|startdde|dde-session|kwin' 2>/dev/null); do
+            v=$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n "s/^$1=//p" | head -1)
+            [ -n "$v" ] && break
+        done
+    fi
+    printf '%s' "$v"
+}
+WL=$(session_env WAYLAND_DISPLAY)
+[ -z "$WL" ] && [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && WL=wayland-0
+XD=$(session_env DISPLAY)
+[ -z "$XD" ] && XD=:0
+XA=$(session_env XAUTHORITY)
+[ -z "$XA" ] && XA="$HOME/.Xauthority"
+[ -n "$WL" ] && export WAYLAND_DISPLAY="$WL"
+export DISPLAY="$XD" XAUTHORITY="$XA"
+echo "SESSION_ENV WAYLAND_DISPLAY=${WL:-<none>} DISPLAY=$XD XAUTHORITY=$XA"
+'@
+function Get-RemoteMissingClipTools {
+    $out = Invoke-Ssh "bash -s" -Stdin 'for c in xclip wl-copy wl-paste; do command -v "$c" >/dev/null 2>&1 || echo "MISSING_TOOL $c"; done; echo CHECK_DONE'
+    return @([regex]::Matches(($out | Out-String), 'MISSING_TOOL (\S+)') | ForEach-Object { $_.Groups[1].Value })
+}
+function Ensure-RemoteClipTools {
+    # clipsync 运行时：xclip 读写 X11/Xwayland 剪贴板 + 检测文件复制；wl-copy/wl-paste 走 Wayland
+    # data-control（treeland/wlroots 支持，后台进程无需键盘焦点）。deepin V25 默认都不装 →
+    # 剪贴板同步完全失效。已记住该远端 sudo 密码时自动补装（只缺时才装，一次性），否则只提示命令。
+    $missing = Get-RemoteMissingClipTools
+    if ($missing.Count -eq 0) { return }
+    $pkgs = @()
+    if ($missing -contains 'xclip') { $pkgs += 'xclip' }
+    if (($missing -contains 'wl-copy') -or ($missing -contains 'wl-paste')) { $pkgs += 'wl-clipboard' }
+    $aptCmd = 'apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 ' + ($pkgs -join ' ')
+    if (-not (Read-SudoCache).ContainsKey($script:ResolvedTarget)) {
+        Write-Warn2 ("远端缺剪贴板工具 " + ($missing -join '/') + " — 剪贴板同步会失效")
+        Write-Sub ("远端执行: sudo " + $aptCmd + "   （或 .\connect.ps1 -Rebuild 自动装）")
+        return
+    }
+    $pass = Get-SudoPass
+    Write-Sub ("补装远端剪贴板工具: " + ($pkgs -join ' '))
+    [void](Invoke-Ssh ("sudo -S -p '' env DEBIAN_FRONTEND=noninteractive " + $aptCmd) -Stdin ($pass + "`n"))
+    $still = Get-RemoteMissingClipTools
+    if ($still.Count -eq 0) {
+        Write-OK ("远端剪贴板工具已装: " + ($pkgs -join ' '))
+    } else {
+        Write-Warn2 ("补装失败，仍缺 " + ($still -join '/') + "（apt 源不可达/未授权？）远端手动执行: sudo " + $aptCmd)
+    }
+}
 function Start-RemoteClipsync {
     if ($NoClipsync) { return }
     Write-Step "启动远端 clipsync (listen :$($script:ResolvedClipsyncPort), 文件数据端口 :$($script:ResolvedFileDataPort))"
@@ -911,22 +993,37 @@ function Start-RemoteClipsync {
     if (Test-Path $staged) {
         $arch = (Invoke-Ssh "uname -m" | Out-String).Trim()
         if ($arch -match 'aarch64') {
-            $localSha  = (Get-FileHash $staged -Algorithm SHA256).Hash.ToLower()
+            # 不用 Get-FileHash：同 Protect-Str，PSModulePath 被 pwsh7 污染时 Utility 模块自动加载失败
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $fs  = [System.IO.File]::OpenRead($staged)
+            try { $localSha = ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLower() }
+            finally { $fs.Dispose(); $sha.Dispose() }
             $remoteSha = (Invoke-Ssh "sha256sum ~/.cargo/bin/clipsync 2>/dev/null | cut -d' ' -f1" | Out-String).Trim().ToLower()
             if ($localSha -ne $remoteSha) {
                 Write-Sub "推送 aarch64 clipsync -> 远端 ~/.cargo/bin/clipsync"
                 Invoke-Ssh "mkdir -p ~/.cargo/bin" | Out-Null
-                & scp.exe -q @($script:SshOpts) $staged "$($script:ResolvedTarget):.cargo/bin/clipsync" 2>&1 | Out-Null
-                Invoke-Ssh "chmod +x ~/.cargo/bin/clipsync" | Out-Null
+                # 旧 clipsync 此时还在跑（下面的脚本才 pkill）：直接 scp 覆盖正在执行的文件会被内核以
+                # ETXTBSY（Text file busy）拒绝，而且错误被吞掉、看起来像推成功了。先传临时文件再 mv：
+                # rename 只换目录项，运行中的旧进程继续用旧 inode，重启后就是新版。
+                & scp.exe -q @($script:SshOpts) $staged "$($script:ResolvedTarget):.cargo/bin/clipsync.new" 2>&1 | Out-Null
+                Invoke-Ssh "chmod +x ~/.cargo/bin/clipsync.new && mv -f ~/.cargo/bin/clipsync.new ~/.cargo/bin/clipsync" | Out-Null
+                $remoteSha = (Invoke-Ssh "sha256sum ~/.cargo/bin/clipsync 2>/dev/null | cut -d' ' -f1" | Out-String).Trim().ToLower()
+                if ($localSha -ne $remoteSha) {
+                    Write-Warn2 "远端 clipsync 推送后 SHA 仍不一致（本地 $($localSha.Substring(0,12))，远端 $($remoteSha.Substring(0, [Math]::Min(12, $remoteSha.Length)))），继续使用远端旧版"
+                }
             }
         } else {
             Write-Warn2 "远端 arch=$arch 非 aarch64，跳过 clipsync 二进制推送（文件功能需匹配架构二进制）"
         }
     }
 
+    # clipsync 靠外部工具读写剪贴板，先确保远端装了（deepin V25 默认没有）
+    Ensure-RemoteClipTools
+
     # 用 here-string + bash -s 方式喂脚本，避免 ssh 单行命令对 ; & 的 quote bug。
-    # DISPLAY/XAUTHORITY 必须显式 export（ssh non-interactive 不继承图形 session）——
+    # 会话环境见 $script:SessionEnvDetect。
     # detect_x11 靠 xclip 读 X11 剪贴板检测文件复制；--data-key/--file-data-port 开启文件传输。
+    $envDetect = $script:SessionEnvDetect
     $script = @"
 pkill -f 'cargo/bin/clipsync' 2>/dev/null || true
 sleep 1
@@ -935,11 +1032,7 @@ if [ ! -x "`$HOME/.cargo/bin/clipsync" ]; then
     echo NOT_INSTALLED
     exit 0
 fi
-command -v xclip >/dev/null 2>&1 || echo NO_XCLIP
-export WAYLAND_DISPLAY=wayland-0
-export XDG_RUNTIME_DIR=/run/user/1000
-export DISPLAY=:0
-export XAUTHORITY=`$HOME/.Xauthority
+"@ + "`n" + $envDetect + "`n" + @"
 nohup "`$HOME/.cargo/bin/clipsync" --listen 0.0.0.0:$port --data-key '$key' --file-data-port $fileport > /tmp/clipsync.log 2>&1 < /dev/null &
 disown
 sleep 1
@@ -947,8 +1040,8 @@ pgrep -f cargo/bin/clipsync >/dev/null && echo OK || echo FAIL
 "@
     $out = Invoke-Ssh "bash -s" -Stdin $script
     $joined = ($out -join "`n")
-    if ($joined -match 'NO_XCLIP') {
-        Write-Warn2 "远端未装 xclip — 文件复制检测会失效！远端执行: sudo apt install -y xclip"
+    if ($joined -match 'SESSION_ENV (.*)') {
+        Write-Sub ("远端图形会话: " + $matches[1].Trim())
     }
     if ($joined -match 'NOT_INSTALLED') {
         Write-Warn2 "远端无 clipsync 二进制（本地暂存 bin\clipsync-linux-aarch64 缺失？）"
@@ -995,7 +1088,9 @@ fi
 }
 function Start-RemoteDaemon {
     Write-Step "启动远端 lan-mouse daemon"
-    $cmd = @'
+    # 先 export 会话环境：treeland 后端要 WAYLAND_DISPLAY 才能连上 compositor 建 virtual keyboard，
+    # 拿不到就自动退回纯 uinput 后端（键盘照样能用，只是走 uinput 设备）。
+    $cmd = $script:SessionEnvDetect + "`n" + @'
 pkill -f "cargo/bin/lan-mouse -d" 2>/dev/null || true
 sleep 1
 rm -f /tmp/lan-mouse.log
@@ -1006,10 +1101,12 @@ tail -10 /tmp/lan-mouse.log
 '@
     $out = Invoke-Ssh "bash -s" -Stdin $cmd
     $joined = ($out -join "`n")
-    if ($joined -match 'using emulation backend: uinput') {
+    if ($joined -match 'using emulation backend: treeland') {
+        Write-OK "treeland backend 启动（键盘: zwp_virtual_keyboard_v1 协议，指针: uinput）"
+    } elseif ($joined -match 'using emulation backend: uinput') {
         Write-OK "uinput backend 启动"
     } elseif ($joined -match 'using emulation backend:') {
-        Write-Warn2 "启动了，但未使用 uinput backend"
+        Write-Warn2 "启动了，但未使用 treeland/uinput backend"
         Write-Sub $joined
     } else {
         Write-Warn2 "daemon 状态待确认，日志:"

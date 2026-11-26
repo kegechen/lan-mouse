@@ -127,15 +127,28 @@ $clipsyncExe = Join-Path $clipsyncDir 'target\release\clipsync.exe'
 if (-not (Test-Path $clipsyncExe)) { throw "clipsync.exe not found at $clipsyncExe" }
 Write-OK ("clipsync.exe: " + [math]::Round((Get-Item $clipsyncExe).Length / 1MB, 2) + " MB")
 
-# ---------- 4.5. 交叉编 aarch64-linux-musl（可选，需要 zig + cargo-zigbuild）----------
+# ---------- 4.5. 交叉编 aarch64-linux-musl（可选：zig + cargo-zigbuild，或 rustup 装了 musl target 时用 rust-lld）----------
 Write-H "[4.5] cross-compile clipsync for aarch64-unknown-linux-musl (optional)"
 $clipsyncAarch64 = $null
-if ((Get-Command zig -ErrorAction SilentlyContinue) -and (Get-Command cargo-zigbuild -ErrorAction SilentlyContinue)) {
+$haveZig = (Get-Command zig -ErrorAction SilentlyContinue) -and (Get-Command cargo-zigbuild -ErrorAction SilentlyContinue)
+# clipsync 在 Linux 上是纯 Rust 依赖，Rust 自带的 rust-lld + musl 自带 crt 就能静态链接，不必非装 zig
+$haveMusl = (Get-Command rustup -ErrorAction SilentlyContinue) -and
+    ((& rustup target list --installed 2>$null) -contains 'aarch64-unknown-linux-musl')
+if ($haveZig -or $haveMusl) {
     Push-Location $clipsyncDir
+    $prevLinker = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
     try {
-        & cargo zigbuild --release --target aarch64-unknown-linux-musl
+        if ($haveZig) {
+            & cargo zigbuild --release --target aarch64-unknown-linux-musl
+        } else {
+            $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = 'rust-lld'
+            & cargo build --release --target aarch64-unknown-linux-musl
+        }
         if ($LASTEXITCODE -ne 0) { throw "clipsync aarch64 cross-build failed (exit $LASTEXITCODE)" }
-    } finally { Pop-Location }
+    } finally {
+        $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = $prevLinker
+        Pop-Location
+    }
     $aarch64Out = Join-Path $clipsyncDir 'target\aarch64-unknown-linux-musl\release\clipsync'
     if (Test-Path $aarch64Out) {
         $clipsyncAarch64 = $aarch64Out
@@ -144,7 +157,7 @@ if ((Get-Command zig -ErrorAction SilentlyContinue) -and (Get-Command cargo-zigb
         Write-Wm "aarch64 交叉编译完成但产物不存在于 $aarch64Out"
     }
 } else {
-    Write-Wm "未找到 zig/cargo-zigbuild，跳过 aarch64 交叉编译；connect.ps1 将复用远端已有 clipsync 或已暂存的 bin\clipsync-linux-aarch64"
+    Write-Wm "未找到 zig/cargo-zigbuild，也没装 aarch64-unknown-linux-musl target（rustup target add aarch64-unknown-linux-musl），跳过 aarch64 交叉编译；connect.ps1 将复用远端已有 clipsync 或已暂存的 bin\clipsync-linux-aarch64"
 }
 
 # ---------- 5. 部署 ----------
@@ -178,10 +191,18 @@ Copy-Item (Join-Path $ScriptDir 'USAGE.md')    $DeployDir -Force
 # 远端编译源码：部署目录不是 git 仓库，connect.ps1 -Rebuild 靠 .source-repo 找回本仓库实时打包；
 # 同时刷新缓存包（含未提交改动）兜底仓库被挪走的情况 —— 之前缓存包从不刷新，重编一直编旧代码
 [System.IO.File]::WriteAllText((Join-Path $DeployDir '.source-repo'), $RepoRoot, [System.Text.UTF8Encoding]::new($false))
-$srcRef = (& git -C $RepoRoot stash create 2>$null | Out-String).Trim()
-if (-not $srcRef) { $srcRef = 'HEAD' }
-& git -C $RepoRoot archive --format=tar.gz -o (Join-Path $DeployDir 'lan-mouse-src.tar.gz') $srcRef
-if ($LASTEXITCODE -eq 0) { Write-OK "lan-mouse-src.tar.gz refreshed ($srcRef)" }
+# EAP=Stop 下 git 的 stderr 警告（autocrlf 的 "LF will be replaced by CRLF"）会被当终止错误，临时降级
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $srcRef = (& git -c core.safecrlf=false -C $RepoRoot stash create 2>$null | Out-String).Trim()
+    if (-not $srcRef) { $srcRef = 'HEAD' }
+    & git -c core.safecrlf=false -C $RepoRoot archive --format=tar.gz -o (Join-Path $DeployDir 'lan-mouse-src.tar.gz') $srcRef
+    $archiveOk = ($LASTEXITCODE -eq 0)
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($archiveOk) { Write-OK "lan-mouse-src.tar.gz refreshed ($srcRef)" }
 
 # patches 归档：以后想给 UOS 端做完整重装时用
 Copy-Item (Join-Path $RepoRoot 'input-emulation\src\uinput.rs')  $patches -Force
