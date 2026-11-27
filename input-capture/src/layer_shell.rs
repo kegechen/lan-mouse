@@ -111,6 +111,9 @@ struct State {
     pending_events: VecDeque<(Position, CaptureEvent)>,
     output_info: Vec<(WlOutput, OutputInfo)>,
     scroll_discrete_pending: bool,
+    /// edge detection only: entering a barrier reports `Begin` but never
+    /// locks the pointer or takes keyboard focus (see `InputCapture::set_passive`)
+    passive: bool,
 }
 
 struct Inner {
@@ -331,6 +334,7 @@ impl LayerShellInputCapture {
             pending_events: VecDeque::new(),
             output_info: vec![],
             scroll_discrete_pending: false,
+            passive: false,
         };
 
         // dispatch registry to () again, in order to read all wl_outputs
@@ -437,6 +441,11 @@ impl State {
     }
 
     fn ungrab(&mut self) {
+        // passive mode never grabs, so there is nothing to undo
+        if self.passive {
+            return;
+        }
+
         // get focused client
         let window = match self.focused.as_ref() {
             Some(focused) => focused,
@@ -580,6 +589,11 @@ impl Capture for LayerShellInputCapture {
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
     }
+
+    fn set_passive(&mut self, passive: bool) -> bool {
+        self.0.get_mut().state.passive = passive;
+        true
+    }
 }
 
 impl Stream for LayerShellInputCapture {
@@ -684,7 +698,9 @@ impl Dispatch<WlPointer, ()> for State {
                 {
                     if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
                         app.focused = Some(window.clone());
-                        app.grab(&surface, pointer, serial, qh);
+                        if !app.passive {
+                            app.grab(&surface, pointer, serial, qh);
+                        }
                     } else {
                         return;
                     }
@@ -710,6 +726,12 @@ impl Dispatch<WlPointer, ()> for State {
                 }
                 app.ungrab();
             }
+            // passive barriers only report reaching the edge (`Begin`); clicks and
+            // scrolling on the 1px barrier strip are not forwarded anywhere
+            wl_pointer::Event::Button { .. }
+            | wl_pointer::Event::Axis { .. }
+            | wl_pointer::Event::AxisValue120 { .. }
+                if app.passive => {}
             wl_pointer::Event::Button {
                 serial: _,
                 time,

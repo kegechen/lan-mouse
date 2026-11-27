@@ -23,6 +23,7 @@ use lan_mouse_ipc::{
 };
 
 mod capture_task;
+mod edge_return;
 mod emulation_task;
 mod keepalive_task;
 mod network_task;
@@ -61,6 +62,8 @@ pub struct Server {
     pending_frontend_events: Rc<RefCell<VecDeque<FrontendEvent>>>,
     capture_status: Rc<Cell<Status>>,
     emulation_status: Rc<Cell<Status>>,
+    /// bookkeeping for [`Config::edge_return_only`] (unused otherwise)
+    edge_return: Rc<RefCell<edge_return::EdgeReturn>>,
 }
 
 #[derive(Default)]
@@ -115,6 +118,7 @@ impl Server {
             pending_frontend_events: Rc::new(RefCell::new(VecDeque::new())),
             capture_status: Default::default(),
             emulation_status: Default::default(),
+            edge_return: Default::default(),
         }
     }
 

@@ -171,6 +171,20 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// release the mouse because the remote took control back across its edge:
+    /// backends that can, put the cursor back on the edge it originally left through
+    pub async fn release_to_edge(&mut self) -> Result<(), CaptureError> {
+        self.capture.hint_release_to_edge();
+        self.release().await
+    }
+
+    /// passive edge detection: report reaching a barrier as [`CaptureEvent::Begin`]
+    /// without grabbing pointer or keyboard. Returns `false` if the backend cannot
+    /// do that (it then grabs as usual and the caller has to release right away).
+    pub fn set_passive(&mut self, passive: bool) -> bool {
+        self.capture.set_passive(passive)
+    }
+
     /// destroy the input capture
     pub async fn terminate(&mut self) -> Result<(), CaptureError> {
         self.capture.terminate().await
@@ -276,6 +290,15 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
+
+    /// hint for the [`Capture::release`] that follows: control was handed back
+    /// across the edge, so put the cursor on that edge if the backend can
+    fn hint_release_to_edge(&mut self) {}
+
+    /// see [`InputCapture::set_passive`]; returns whether passive mode is supported
+    fn set_passive(&mut self, _passive: bool) -> bool {
+        false
+    }
 }
 
 async fn create_backend(

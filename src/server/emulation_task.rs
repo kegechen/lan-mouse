@@ -1,5 +1,5 @@
 use local_channel::mpsc::{Receiver, Sender};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Instant};
 
 use lan_mouse_proto::ProtoEvent;
 use tokio::task::JoinHandle;
@@ -136,6 +136,7 @@ async fn handle_incoming_event(
         return Ok(());
     };
 
+    let edge_return = server.config.edge_return_only;
     match (event, addr) {
         (ProtoEvent::Pong, _) => { /* ignore pong events */ }
         (ProtoEvent::Ping, addr) => {
@@ -143,7 +144,16 @@ async fn handle_incoming_event(
         }
         (ProtoEvent::Leave(_), _) => {
             log::info!("got Leave from {addr} → release_keys");
+            if edge_return {
+                server.edge_return.borrow_mut().left(handle);
+            }
             emulate.release_keys(handle).await?
+        }
+        (ProtoEvent::Ack(_), _) if edge_return => {
+            // never sending in this mode: an Ack confirms that we handed control back
+            if server.edge_return.borrow_mut().acked(handle) {
+                log::info!("got Ack from {addr} → control handed back");
+            }
         }
         (ProtoEvent::Ack(_), _) => {
             log::info!("got Ack from {addr} → state=Sending");
@@ -151,6 +161,9 @@ async fn handle_incoming_event(
         }
         (ProtoEvent::Enter(_), _) => {
             log::info!("got Enter from {addr} → state=Receiving (this releases pointer back to Windows)");
+            if edge_return {
+                server.edge_return.borrow_mut().entered(handle, Instant::now());
+            }
             server.set_state(State::Receiving);
             let _ = sender_tx.send((ProtoEvent::Ack(0), addr));
         }
@@ -162,6 +175,17 @@ async fn handle_incoming_event(
                 server.update_pressed_keys(handle, has_pressed_keys);
                 if has_pressed_keys {
                     server.restart_ping_timer();
+                }
+                // still receiving input after handing control back: the peer
+                // missed our Enter (UDP), so send it again
+                if edge_return
+                    && server
+                        .edge_return
+                        .borrow_mut()
+                        .input(handle, &e, Instant::now())
+                {
+                    log::info!("still getting input from {addr} after handing back → resending Enter");
+                    let _ = sender_tx.send((ProtoEvent::Enter(0), addr));
                 }
             }
         }

@@ -58,6 +58,8 @@ enum Request {
 pub struct WindowsInputCapture {
     event_rx: Receiver<(Position, CaptureEvent)>,
     msg_thread: Option<std::thread::JoinHandle<()>>,
+    /// 下一次 release 是对端从它那侧边缘交回控制权（hint_release_to_edge 置位）
+    release_to_edge: bool,
 }
 
 enum EventType {
@@ -67,8 +69,12 @@ enum EventType {
 }
 
 unsafe fn signal_message_thread(event_type: EventType) {
+    post_message_thread(event_type, 0);
+}
+
+unsafe fn post_message_thread(event_type: EventType, lparam: isize) {
     if let Some(event_tid) = get_event_tid() {
-        PostThreadMessageW(event_tid, WM_USER, WPARAM(event_type as usize), LPARAM(0)).unwrap();
+        PostThreadMessageW(event_tid, WM_USER, WPARAM(event_type as usize), LPARAM(lparam)).unwrap();
     } else {
         panic!();
     }
@@ -99,12 +105,18 @@ impl Capture for WindowsInputCapture {
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        unsafe { signal_message_thread(EventType::Release) };
+        // lParam=1：释放后把光标放回当初越界的那条边（见消息循环 Release 分支）
+        let to_edge = std::mem::take(&mut self.release_to_edge);
+        unsafe { post_message_thread(EventType::Release, to_edge as isize) };
         Ok(())
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
+    }
+
+    fn hint_release_to_edge(&mut self) {
+        self.release_to_edge = true;
     }
 }
 
@@ -136,6 +148,25 @@ static INJECTED_MOTION: AtomicU32 = AtomicU32::new(0);
 unsafe fn warp_cursor_to(point: (i32, i32)) {
     INJECTED_MOTION.fetch_add(1, Ordering::SeqCst);
     let _ = SetCursorPos(point.0, point.1);
+}
+
+/// 对端交回控制权后光标的落点：当初越界的入口点，再沿越界方向往屏内缩几个像素。
+/// 缩进必须大于 at_barrier 的 BARRIER_TOL（2px），否则 dwell 兜底会把落点当成"贴边"，
+/// 手一抖就又开始越界倒计时。
+fn edge_return_point(entry: (i32, i32), pos: Position, displays: &[RECT]) -> (i32, i32) {
+    const RETURN_INSET: i32 = 8;
+    let (x, y) = entry;
+    let inside = match pos {
+        Position::Left => (x + RETURN_INSET, y),
+        Position::Right => (x - RETURN_INSET, y),
+        Position::Top => (x, y + RETURN_INSET),
+        Position::Bottom => (x, y - RETURN_INSET),
+    };
+    if in_display_region(inside, displays) {
+        inside
+    } else {
+        entry
+    }
 }
 
 unsafe fn anchor_for_entry(entry: (i32, i32), displays: &[RECT]) -> (i32, i32) {
@@ -1232,10 +1263,18 @@ fn message_thread(ready_tx: mpsc::Sender<()>) {
                     x if x == EventType::Exit as usize => break,
                     x if x == EventType::Release as usize => {
                         let was = ACTIVE_CLIENT.take();
-                        log::info!("RELEASE: was_active={was:?}");
+                        let to_edge = msg.lParam.0 != 0;
+                        log::info!("RELEASE: was_active={was:?} to_edge={to_edge}");
                         // 记录释放方向+时刻，供 release-cooldown 判定（防止贴边瞬间重入同一侧）
                         if let Some(p) = was {
                             LAST_RELEASE = Some((p, std::time::Instant::now()));
+                            // 对端从它那侧的边缘交回控制权：光标回到当初越界离开的位置，
+                            // 而不是停在 MOTION_ANCHOR（屏幕中央）
+                            if to_edge {
+                                let back = edge_return_point(ENTRY_POINT, p, get_display_regions());
+                                log::info!("cursor back to edge at ({},{})", back.0, back.1);
+                                warp_cursor_to(back);
+                            }
                         }
                         restore_cursor(); // 释放回 Windows 时恢复光标
                     }
@@ -1292,6 +1331,7 @@ impl WindowsInputCapture {
             Self {
                 msg_thread,
                 event_rx: rx,
+                release_to_edge: false,
             }
         }
     }
@@ -1392,6 +1432,18 @@ mod tests {
         assert_eq!(at_barrier((1919, 800), &d), None);
         // 屏2 顶边 x=2500：上方没有屏幕（屏1 只占 x<1920）
         assert_eq!(at_barrier((2500, 500), &d), Some(Position::Top));
+    }
+
+    /// 交回控制权的落点：在入口点基础上往屏内缩，且不再算"贴边"
+    #[test]
+    fn edge_return_point_moves_inside_and_off_the_barrier() {
+        let d = side_by_side();
+        let back = edge_return_point((3839, 500), Position::Right, &d);
+        assert_eq!(back, (3831, 500));
+        assert_eq!(at_barrier(back, &d), None);
+        assert_eq!(edge_return_point((0, 300), Position::Left, &d), (8, 300));
+        assert_eq!(edge_return_point((2500, 0), Position::Top, &d), (2500, 8));
+        assert_eq!(edge_return_point((500, 1079), Position::Bottom, &d), (500, 1071));
     }
 
     #[test]

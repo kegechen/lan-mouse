@@ -728,6 +728,8 @@ function Install-Remote {
 release_bind = ["KeyRightalt"]
 port = $($script:ResolvedPort)
 authentication_key = "$($script:ResolvedAuthKey)"
+# 光标推到朝 Windows 的屏幕边缘即交回 Windows（UOS 不抓取本机输入）
+edge_return_only = true
 
 [$opp]
 hostname = "win-host"
@@ -871,7 +873,9 @@ if ! pkg-config --exists libudev 2>/dev/null; then
 fi
 cd "$HOME/src/lan-mouse"
 # treeland_emulation：deepin V25 上键盘走 virtual-keyboard 协议；非 treeland 会话运行时自动退回 uinput
-cargo install --locked --path . --no-default-features --features uinput_emulation,treeland_emulation --force
+# layer_shell_capture：只用来在屏幕边缘放被动 barrier（config 里 edge_return_only = true），
+#   Windows 光标被推到 UOS 朝 Windows 的那条边时把控制权交回 Windows；UOS 本身从不抓取/转发输入
+cargo install --locked --path . --no-default-features --features uinput_emulation,treeland_emulation,layer_shell_capture --force
 
 echo "[8/8] deploy uos config"
 mkdir -p "$HOME/.config/lan-mouse"
@@ -1061,6 +1065,8 @@ function Ensure-RemoteConfig {
 release_bind = ["KeyRightalt"]
 port = $($script:ResolvedPort)
 authentication_key = "$($script:ResolvedAuthKey)"
+# 光标推到朝 Windows 的屏幕边缘即交回 Windows（UOS 不抓取本机输入）
+edge_return_only = true
 
 [$opp]
 hostname = "win-host"

@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender};
-use std::{collections::HashSet, net::SocketAddr};
+use std::{collections::HashSet, net::SocketAddr, time::Instant};
 
 use tokio::{process::Command, task::JoinHandle};
 
@@ -12,7 +12,7 @@ use input_capture::{
 use crate::server::State;
 use lan_mouse_ipc::{ClientHandle, Status};
 
-use super::Server;
+use super::{edge_return::Refusal, Server};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CaptureRequest {
@@ -73,6 +73,14 @@ async fn do_capture(
 
     server.set_capture_status(Status::Enabled);
 
+    let edge_return = server.config.edge_return_only;
+    let passive = edge_return && capture.set_passive(true);
+    if passive {
+        log::info!("edge_return_only: passive edge barriers, reaching one hands control back to the peer driving this device");
+    } else if edge_return {
+        log::warn!("edge_return_only: this capture backend always grabs, releasing it right after every edge hit");
+    }
+
     // Tracks which capture handles currently have an edge barrier, so that
     // Create/Destroy requests are idempotent (InputCapture::create panics on a
     // duplicate handle and destroy expects an existing one). Reset on every
@@ -98,7 +106,13 @@ async fn do_capture(
         tokio::select! {
             event = capture.next() => match event {
                 Some(event) => {
-                    if !handle_capture_event(server, &mut capture, sender_tx, event?).await? {
+                    let event = event?;
+                    let keep_going = if edge_return {
+                        handle_edge_return_event(server, &mut capture, passive, sender_tx, event).await?
+                    } else {
+                        handle_capture_event(server, &mut capture, sender_tx, event).await?
+                    };
+                    if !keep_going {
                         break;
                     }
                 }
@@ -165,10 +179,12 @@ async fn handle_capture_event(
         spawn_hook_command(server, handle);
     }
 
-    // release capture if emulation set state to Receiveing
+    // release capture if emulation set state to Receiveing: a peer sent `Enter`
+    // because its (emulated) pointer reached its edge facing us, so put the
+    // cursor back on the edge it left through
     if server.get_state() == State::Receiving {
-        log::info!("state==Receiving on capture event {event:?} → capture.release() (someone flipped state)");
-        capture.release().await?;
+        log::info!("state==Receiving on capture event {event:?} → capture.release_to_edge() (peer took control back)");
+        capture.release_to_edge().await?;
         return Ok(true);
     }
 
@@ -200,6 +216,59 @@ async fn handle_capture_event(
         }
     };
 
+    Ok(true)
+}
+
+/// [`crate::config::Config::edge_return_only`]: nothing is captured or forwarded;
+/// the pointer of the peer driving this device reaching the barrier facing that
+/// peer sends it `Enter`, so it releases its capture and takes control back.
+/// Returns `false` if the capture loop must exit.
+async fn handle_edge_return_event(
+    server: &Server,
+    capture: &mut InputCapture,
+    passive: bool,
+    sender_tx: &Sender<(ProtoEvent, SocketAddr)>,
+    (handle, event): (CaptureHandle, CaptureEvent),
+) -> Result<bool, CaptureError> {
+    if event != CaptureEvent::Begin {
+        return Ok(true);
+    }
+    if !passive {
+        // the backend grabbed pointer and keyboard; give them back right away
+        capture.release().await?;
+    }
+
+    let Some((edge, keys_held, addr)) = server
+        .client_manager
+        .borrow()
+        .get(handle)
+        .map(|(c, s)| (c.pos, s.has_pressed_keys, s.active_addr))
+    else {
+        return Ok(true);
+    };
+    let decision =
+        server
+            .edge_return
+            .borrow_mut()
+            .begin_hand_back(handle, edge, keys_held, Instant::now());
+    match decision {
+        // the local mouse touched the edge: nothing to hand back
+        Err(Refusal::NotControlling) => {
+            log::debug!("({handle}) {edge} edge reached, not handing back: {}", Refusal::NotControlling)
+        }
+        Err(e) => log::info!("({handle}) {edge} edge reached, not handing back: {e}"),
+        Ok(()) => {
+            let Some(addr) = addr else {
+                log::warn!("({handle}) {edge} edge reached but the peer has no address");
+                return Ok(true);
+            };
+            log::info!("({handle}) pointer reached the {edge} edge → Enter: handing control back to {addr}");
+            if sender_tx.send((ProtoEvent::Enter(0), addr)).is_err() {
+                log::warn!("sender channel closed → exiting capture loop");
+                return Ok(false);
+            }
+        }
+    }
     Ok(true)
 }
 

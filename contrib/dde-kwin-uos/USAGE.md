@@ -97,9 +97,31 @@ dwell 满足时小条消失（鼠标越界），鼠标拉回内部时小条立�
 `-DemoIndicator` 模式下 indicator 用不透明红色 + 永久显示，方便远程
 截屏验证位置/尺寸。
 
-### 释放（Release）
+### 回到 Windows
 
-越界到远端后，按 **A + S + D + F** 四键同时按下，鼠标键盘控制权回到 Windows。
+两种方式，任选：
+
+- **推回屏幕边缘**：在远端把光标推到**朝 Windows 的那条边**（UOS 在 Windows 右边 →
+  推 UOS 的左边缘），控制权立即回到 Windows，Windows 光标出现在当初越界出去的那条边上
+  （往里缩 8 px，不会马上又越界回去）。
+- **热键**：按 **右 Alt**（`release_bind = ["KeyRightalt"]`），光标回到 Windows。
+
+边缘交回的几个约束（都是为了防误触）：
+
+- 只在 Windows 正操控远端、且最近一次移动是**朝这条边推过去**时才交回；远端本机鼠标碰到边缘、
+  或光标本来就停在边上（上次交回时留下的）不会触发。
+- 按住鼠标键（拖窗口贴边、拖选文本）或按着键盘键时不交回，松开后再推一下即可。
+- 交回走 UDP；万一丢包，只要 Windows 还在往远端发输入就每 50 ms 重发一次，1 秒仍无回应放弃
+  （之后再推一次边缘即可）。
+
+原理：远端 config 里 `edge_return_only = true`，lan-mouse 用 layer-shell 在朝 Windows 的边上放
+1 px 宽的**被动** barrier——不抓指针、不抓键盘、不转发任何本机输入，只在光标碰到它时给 Windows
+发 `Enter`；Windows 收到后照常切回本机并回 `Ack`。需要远端二进制带 `layer_shell_capture`
+特性（`connect.ps1 -Rebuild` 已默认加上）、合成器支持 `zwlr_layer_shell_v1`（treeland、KWin
+都支持）。远端 `/tmp/lan-mouse.log` 里有 `edge_return_only: passive edge barriers` 即生效；若是
+`no backend available`，说明二进制还是旧的，`-Rebuild` 一次。
+
+副作用：那条边最外侧 1 px 被 barrier 覆盖，点在屏幕最左一列像素上的点击会被吞掉（往里一点即可）。
 
 ---
 

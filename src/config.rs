@@ -27,6 +27,10 @@ pub struct ConfigToml {
     /// Both peers MUST use the same value.  When absent, the server
     /// operates in fail-closed mode: all remote events are rejected.
     pub authentication_key: Option<String>,
+    /// Use the edge barriers only to hand control back to the device that is
+    /// currently driving this one (its pointer reached our edge facing it);
+    /// never capture and forward local input. See [`Config::edge_return_only`].
+    pub edge_return_only: Option<bool>,
     pub left: Option<TomlClient>,
     pub right: Option<TomlClient>,
     pub top: Option<TomlClient>,
@@ -255,6 +259,11 @@ pub struct Config {
     /// Pre-shared key bytes for HMAC-SHA256 peer authentication.
     /// `None` means fail-closed: all remote UDP events are rejected.
     pub authentication_key: Option<Vec<u8>>,
+    /// Edge barriers never grab: when the emulated pointer of the peer that is
+    /// driving us reaches its barrier, send it `Enter` so it releases its
+    /// capture (control goes back to it). Meant for a device that is only ever
+    /// controlled remotely, e.g. a Linux box driven from a Windows hub.
+    pub edge_return_only: bool,
 }
 
 pub struct ConfigClient {
@@ -343,6 +352,11 @@ impl Config {
             })
             .map(|s| s.into_bytes());
 
+        let edge_return_only = config_toml
+            .as_ref()
+            .and_then(|c| c.edge_return_only)
+            .unwrap_or(false);
+
         let mut clients: Vec<(TomlClient, Position)> = vec![];
 
         if let Some(config_toml) = config_toml {
@@ -375,6 +389,7 @@ impl Config {
             test_capture,
             test_emulation,
             authentication_key,
+            edge_return_only,
         })
     }
 
