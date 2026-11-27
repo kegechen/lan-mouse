@@ -218,7 +218,31 @@ fn rearm_ms() -> u64 {
     parsed
 }
 
-/// returns the barrier (display edge) the point is touching, or None if interior
+/// 多屏时整个虚拟桌面算【一个整体】：只有桌面外轮廓（最左/最右/最上/最下）才是
+/// barrier，屏幕之间的接缝不是。
+///
+/// 判据：从 `display` 在 `pos` 方向的边缘再往外探 1px，若探测点落在另一块屏幕里，
+/// 说明这条边是内部接缝 → 不是 barrier。
+///
+/// 逐点探测而非取全局 min/max，是为了正确处理错位/不等高的扩展屏：例如左屏顶边
+/// 高于右屏顶边时，左屏顶边上方确实没有屏幕，它就该算外轮廓的一部分。
+fn is_outer_edge(
+    display: &RECT,
+    point: (i32, i32),
+    pos: Position,
+    displays: &[RECT],
+) -> bool {
+    let (x, y) = point;
+    let probe = match pos {
+        Position::Left => (display.left - 1, y),
+        Position::Right => (display.right, y),
+        Position::Top => (x, display.top - 1),
+        Position::Bottom => (x, display.bottom),
+    };
+    !in_display_region(probe, displays)
+}
+
+/// returns the barrier (outer desktop edge) the point is touching, or None if interior
 fn at_barrier(point: (i32, i32), displays: &[RECT]) -> Option<Position> {
     let display = displays.iter().find(|&d| is_within_dp_region(point, d))?;
     let (x, y) = point;
@@ -227,11 +251,23 @@ fn at_barrier(point: (i32, i32), displays: &[RECT]) -> Option<Position> {
     // check_client_activation 的 still_at 判定就 false → cancel_pending 把倒计时
     // 清零，结果"靠边总不容易触发倒计时"。TOL=2 给 3px 死区，匹配 1-2 像素体感。
     const BARRIER_TOL: i32 = 2;
-    if x - display.left <= BARRIER_TOL { return Some(Position::Left); }
-    if (display.right - 1) - x <= BARRIER_TOL { return Some(Position::Right); }
-    if y - display.top <= BARRIER_TOL { return Some(Position::Top); }
-    if (display.bottom - 1) - y <= BARRIER_TOL { return Some(Position::Bottom); }
-    None
+    [
+        Position::Left,
+        Position::Right,
+        Position::Top,
+        Position::Bottom,
+    ]
+    .into_iter()
+    .find(|&pos| {
+        let touching = match pos {
+            Position::Left => x - display.left <= BARRIER_TOL,
+            Position::Right => (display.right - 1) - x <= BARRIER_TOL,
+            Position::Top => y - display.top <= BARRIER_TOL,
+            Position::Bottom => (display.bottom - 1) - y <= BARRIER_TOL,
+        };
+        // 贴边还不够 —— 必须是虚拟桌面的外轮廓，接缝不算
+        touching && is_outer_edge(display, point, pos, displays)
+    })
 }
 
 // === Win11-style sticky-edge visual indicator ===
@@ -981,36 +1017,36 @@ fn is_within_dp_boundary(point: (i32, i32), display: &RECT, pos: Position) -> bo
     }
 }
 
-/// returns whether the given position is within the display bounds with respect to the given
-/// barrier position
-///
-/// # Arguments
-///
-/// * `x`:
-/// * `y`:
-/// * `displays`:
-/// * `pos`:
-///
-/// returns: bool
-///
-fn in_bounds(point: (i32, i32), displays: &[RECT], pos: Position) -> bool {
-    displays
-        .iter()
-        .any(|d| is_within_dp_boundary(point, d, pos))
-}
-
 fn in_display_region(point: (i32, i32), displays: &[RECT]) -> bool {
     displays.iter().any(|d| is_within_dp_region(point, d))
 }
 
+/// 光标是否从源屏（prev 所在屏）在 `pos` 方向上离开了【整个虚拟桌面】。
+///
+/// 三个条件缺一不可：
+/// 1. prev 在某块屏内 —— 有明确的源屏可参照；
+/// 2. curr 越过源屏在 `pos` 方向的边缘；
+/// 3. curr 没有落到别的屏上 —— 否则只是从一块屏走到相邻屏（接缝），不是越界。
+///
+/// 条件 3 取代了旧的 `in_bounds` 单轴全局比较：后者在错位扩展屏下会漏报，例如右屏
+/// 顶边比左屏高时，从左屏顶边出去的点仍满足 `any(d.top <= y)`，被误判成还在桌面内。
 fn moved_across_boundary(
     prev_pos: (i32, i32),
     curr_pos: (i32, i32),
     displays: &[RECT],
     pos: Position,
 ) -> bool {
-    /* was within bounds, but is not anymore */
-    in_display_region(prev_pos, displays) && !in_bounds(curr_pos, displays, pos)
+    let Some(src) = displays.iter().find(|d| is_within_dp_region(prev_pos, d)) else {
+        return false;
+    };
+    let (x, y) = curr_pos;
+    let crossed = match pos {
+        Position::Left => x < src.left,
+        Position::Right => x >= src.right,
+        Position::Top => y < src.top,
+        Position::Bottom => y >= src.bottom,
+    };
+    crossed && !in_display_region(curr_pos, displays)
 }
 
 fn entered_barrier(
@@ -1275,5 +1311,123 @@ impl Drop for WindowsInputCapture {
     fn drop(&mut self) {
         unsafe { signal_message_thread(EventType::Exit) };
         let _ = self.msg_thread.take().unwrap().join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    /// 单屏 1920x1080
+    fn single() -> Vec<RECT> {
+        vec![rect(0, 0, 1920, 1080)]
+    }
+
+    /// 并排双屏：屏1 在左，屏2 在右，等高对齐
+    fn side_by_side() -> Vec<RECT> {
+        vec![rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)]
+    }
+
+    /// 错位双屏：屏2 在右，但整体下移 500px（屏1 右边缘上半段没有邻居）
+    fn staggered() -> Vec<RECT> {
+        vec![rect(0, 0, 1920, 1080), rect(1920, 500, 3840, 1580)]
+    }
+
+    #[test]
+    fn single_display_edges_are_barriers() {
+        let d = single();
+        assert_eq!(at_barrier((0, 500), &d), Some(Position::Left));
+        assert_eq!(at_barrier((1919, 500), &d), Some(Position::Right));
+        assert_eq!(at_barrier((960, 0), &d), Some(Position::Top));
+        assert_eq!(at_barrier((960, 1079), &d), Some(Position::Bottom));
+        assert_eq!(at_barrier((960, 540), &d), None);
+    }
+
+    /// 回归用例：扩展屏的内侧边缘（两屏接缝）不该再触发
+    #[test]
+    fn seam_between_displays_is_not_a_barrier() {
+        let d = side_by_side();
+        // 屏2 的左边缘 == 接缝
+        assert_eq!(at_barrier((1920, 500), &d), None);
+        assert_eq!(at_barrier((1921, 500), &d), None);
+        // 屏1 的右边缘 == 同一条接缝
+        assert_eq!(at_barrier((1919, 500), &d), None);
+        assert_eq!(at_barrier((1918, 500), &d), None);
+    }
+
+    #[test]
+    fn outer_edges_of_multi_display_desktop_are_barriers() {
+        let d = side_by_side();
+        // 整个桌面的最左 / 最右
+        assert_eq!(at_barrier((0, 500), &d), Some(Position::Left));
+        assert_eq!(at_barrier((3839, 500), &d), Some(Position::Right));
+        // 最上 / 最下横跨两块屏
+        assert_eq!(at_barrier((500, 0), &d), Some(Position::Top));
+        assert_eq!(at_barrier((2500, 0), &d), Some(Position::Top));
+        assert_eq!(at_barrier((500, 1079), &d), Some(Position::Bottom));
+        assert_eq!(at_barrier((2500, 1079), &d), Some(Position::Bottom));
+    }
+
+    /// 接缝方向被排除后，角落仍应命中另一个方向
+    #[test]
+    fn corner_falls_through_to_the_outer_direction() {
+        let d = side_by_side();
+        // 屏2 左上角：Left 是接缝 → 应命中 Top
+        assert_eq!(at_barrier((1920, 0), &d), Some(Position::Top));
+        // 屏1 左上角：Left 是外轮廓 → Left 优先
+        assert_eq!(at_barrier((0, 0), &d), Some(Position::Left));
+    }
+
+    /// 错位摆放时，没有邻居遮挡的那一段边缘仍是外轮廓
+    #[test]
+    fn staggered_displays_use_per_point_probing() {
+        let d = staggered();
+        // 屏1 右边缘 y=100：屏2 从 y=500 才开始 → 这里外侧没有屏幕
+        assert_eq!(at_barrier((1919, 100), &d), Some(Position::Right));
+        // 屏1 右边缘 y=800：屏2 覆盖到了 → 接缝
+        assert_eq!(at_barrier((1919, 800), &d), None);
+        // 屏2 顶边 x=2500：上方没有屏幕（屏1 只占 x<1920）
+        assert_eq!(at_barrier((2500, 500), &d), Some(Position::Top));
+    }
+
+    #[test]
+    fn crossing_the_seam_is_not_entering_a_barrier() {
+        let d = side_by_side();
+        // 屏1 → 屏2
+        assert_eq!(entered_barrier((1919, 500), (1920, 500), &d), None);
+        // 屏2 → 屏1
+        assert_eq!(entered_barrier((1920, 500), (1919, 500), &d), None);
+    }
+
+    #[test]
+    fn leaving_the_desktop_enters_a_barrier() {
+        let d = side_by_side();
+        assert_eq!(
+            entered_barrier((0, 500), (-1, 500), &d),
+            Some(Position::Left)
+        );
+        assert_eq!(
+            entered_barrier((3839, 500), (3840, 500), &d),
+            Some(Position::Right)
+        );
+        assert_eq!(
+            entered_barrier((2500, 0), (2500, -1), &d),
+            Some(Position::Top)
+        );
+        assert_eq!(
+            entered_barrier((2500, 1079), (2500, 1080), &d),
+            Some(Position::Bottom)
+        );
+    }
+
+    /// 错位布局下，从屏1 顶边出去不该因为"屏2 顶边更高"而被当成还在桌面内
+    #[test]
+    fn staggered_top_edge_is_reported() {
+        let d = vec![rect(0, 0, 1920, 1080), rect(1920, -1080, 3840, 0)];
+        assert_eq!(entered_barrier((500, 0), (500, -1), &d), Some(Position::Top));
     }
 }
