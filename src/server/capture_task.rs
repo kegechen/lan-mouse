@@ -1,4 +1,5 @@
 use futures::StreamExt;
+use input_event::{Event, KeyboardEvent};
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender};
 use std::{
@@ -232,6 +233,31 @@ async fn handle_capture_event(
     // check release bind
     if capture.keys_pressed(&server.release_bind) {
         log::info!("release_bind pressed → capture.release()");
+        // release-bind 的 down 已经发给对端，松开时本机已切回透传、up 不会再转发。
+        // 先补发所有仍按着的键的 key-up 和清空的修饰键，否则对端会一直以为它们按着
+        // （上游 373e382 同类修复；Leave 走 UDP 可能丢，不能只靠对端的 release_keys）。
+        let held = capture.take_pressed_keys();
+        if let Some(addr) = server.active_addr(handle) {
+            for key in held {
+                let up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key: key as u32,
+                    state: 0,
+                }));
+                if let Err(e) = sender_tx.send((up, addr)) {
+                    log::warn!("failed to send key-up on release-bind: {e}");
+                }
+            }
+            let mods_zero = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed: 0,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            }));
+            if let Err(e) = sender_tx.send((mods_zero, addr)) {
+                log::warn!("failed to reset modifiers on release-bind: {e}");
+            }
+        }
         capture.release().await?;
         server.set_state(State::Receiving);
     }

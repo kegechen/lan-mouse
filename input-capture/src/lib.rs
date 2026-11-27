@@ -171,6 +171,13 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// 取出仍按着的键（控制权交回对端前由调用方补发 key-up）。
+    /// release-bind 的 down 已经转发给对端，松手时本机已切回透传、up 不会再转发，
+    /// 不清的话对端会一直以为这些键按着（上游 373e382 同类修复）。
+    pub fn take_pressed_keys(&mut self) -> HashSet<scancode::Linux> {
+        std::mem::take(&mut self.pressed_keys)
+    }
+
     /// release the mouse because the remote took control back across its edge:
     /// backends that can, put the cursor back on the edge it originally left through
     pub async fn release_to_edge(&mut self) -> Result<(), CaptureError> {
