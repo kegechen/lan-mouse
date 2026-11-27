@@ -96,13 +96,20 @@ pub fn is_safe_relpath(rel: &str) -> bool {
 
 /// 控制帧类型枚举。
 ///
-/// `main.rs` 出于 match 可读性直接用字面量（0x01/0x10/0x11）分发，本枚举供
+/// `main.rs` 出于 match 可读性直接用字面量（0x01/0x10/0x11/0x12）分发，本枚举供
 /// 协议文档 + 单测校验用，不视作死代码。
+///
+/// 文件方向：
+/// - Linux → Windows：Linux 发 FILE_OFFER，Windows 粘贴时经数据端口按需拉（`DataReq`）。
+/// - Windows → Linux：Windows 发 FILE_OFFER，Linux 建好接收目录后回 FILE_PULL，
+///   Windows 再经同一数据端口把文件逐个推过去（`UploadReq`）。数据端口始终开在 Linux 侧，
+///   Windows 不用开入站端口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
     Text,
     FileOffer,
     FileRevoke,
+    FilePull,
 }
 
 impl FrameKind {
@@ -111,6 +118,7 @@ impl FrameKind {
             Self::Text => 0x01,
             Self::FileOffer => 0x10,
             Self::FileRevoke => 0x11,
+            Self::FilePull => 0x12,
         }
     }
     pub fn from_type(b: u8) -> Option<Self> {
@@ -118,9 +126,19 @@ impl FrameKind {
             0x01 => Some(Self::Text),
             0x10 => Some(Self::FileOffer),
             0x11 => Some(Self::FileRevoke),
+            0x12 => Some(Self::FilePull),
             _ => None,
         }
     }
+}
+
+/// FILE_PULL 负载：`[session u32 BE]`。
+pub fn encode_pull(session_id: u32) -> [u8; 4] {
+    session_id.to_be_bytes()
+}
+
+pub fn decode_pull(payload: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(payload.try_into().ok()?))
 }
 
 // ===========================================================================
@@ -180,6 +198,65 @@ impl DataReq {
         let mut mac = HmacSha256::new_from_slice(key).map_err(|_| "hmac key")?;
         mac.update(&req.signed_bytes());
         mac.verify_slice(&mac_recv)
+            .map_err(|_| "hmac mismatch".to_string())?;
+        Ok(req)
+    }
+}
+
+/// 推送（Windows → Linux）握手魔数；与 `DATA_MAGIC` 同长，数据服务按前 4 字节分流。
+pub const UPLOAD_MAGIC: &[u8; 4] = b"LMFU";
+
+/// 推送握手：发送方声明要推送 session 里哪个文件、多少字节。
+///
+/// HMAC 覆盖魔数（域分离）：抓到的拉取握手不能改个魔数当推送握手重放。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadReq {
+    pub session_id: u32,
+    pub file_id: u32,
+    pub size: u64,
+}
+
+impl UploadReq {
+    fn signed_bytes(&self) -> [u8; 20] {
+        let mut b = [0u8; 20];
+        b[0..4].copy_from_slice(UPLOAD_MAGIC);
+        b[4..8].copy_from_slice(&self.session_id.to_be_bytes());
+        b[8..12].copy_from_slice(&self.file_id.to_be_bytes());
+        b[12..20].copy_from_slice(&self.size.to_be_bytes());
+        b
+    }
+    fn hmac(&self, key: &[u8]) -> [u8; 32] {
+        let mut mac = HmacSha256::new_from_slice(key).expect("hmac key");
+        mac.update(&self.signed_bytes());
+        mac.finalize().into_bytes().into()
+    }
+    /// 线上：[MAGIC 4][ver 1][hmac 32][session 4][file 4][size 8] = 53 bytes（与拉取握手同长）
+    pub fn encode(&self, key: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(53);
+        v.extend_from_slice(UPLOAD_MAGIC);
+        v.push(DATA_VER);
+        v.extend_from_slice(&self.hmac(key));
+        v.extend_from_slice(&self.signed_bytes()[4..]);
+        v
+    }
+    pub fn decode_and_verify(buf: &[u8], key: &[u8]) -> Result<Self, String> {
+        if buf.len() != 53 {
+            return Err(format!("bad handshake len {}", buf.len()));
+        }
+        if &buf[0..4] != UPLOAD_MAGIC {
+            return Err("bad magic".into());
+        }
+        if buf[4] != DATA_VER {
+            return Err("bad ver".into());
+        }
+        let req = UploadReq {
+            session_id: u32::from_be_bytes(buf[37..41].try_into().unwrap()),
+            file_id: u32::from_be_bytes(buf[41..45].try_into().unwrap()),
+            size: u64::from_be_bytes(buf[45..53].try_into().unwrap()),
+        };
+        let mut mac = HmacSha256::new_from_slice(key).map_err(|_| "hmac key")?;
+        mac.update(&req.signed_bytes());
+        mac.verify_slice(&buf[5..37])
             .map_err(|_| "hmac mismatch".to_string())?;
         Ok(req)
     }
@@ -325,7 +402,33 @@ mod tests {
         assert_eq!(FrameKind::from_type(0x01), Some(FrameKind::Text));
         assert_eq!(FrameKind::from_type(0x10), Some(FrameKind::FileOffer));
         assert_eq!(FrameKind::from_type(0x11), Some(FrameKind::FileRevoke));
+        assert_eq!(FrameKind::from_type(0x12), Some(FrameKind::FilePull));
         assert_eq!(FrameKind::from_type(0x99), None);
+        assert_eq!(decode_pull(&encode_pull(0xdead_beef)), Some(0xdead_beef));
+        assert_eq!(decode_pull(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn upload_handshake_roundtrip_and_domain_separation() {
+        let key = b"shared-secret";
+        let req = UploadReq {
+            session_id: 5,
+            file_id: 9,
+            size: 1 << 33,
+        };
+        let bytes = req.encode(key);
+        assert_eq!(bytes.len(), 53);
+        assert_eq!(UploadReq::decode_and_verify(&bytes, key).unwrap(), req);
+        assert!(UploadReq::decode_and_verify(&bytes, b"wrong").is_err());
+        // 拉取握手改魔数冒充推送握手：HMAC 覆盖魔数，校验失败
+        let mut forged = DataReq {
+            session_id: 5,
+            file_id: 9,
+            offset: 1 << 33,
+        }
+        .encode(key);
+        forged[0..4].copy_from_slice(UPLOAD_MAGIC);
+        assert!(UploadReq::decode_and_verify(&forged, key).is_err());
     }
 
     #[test]

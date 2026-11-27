@@ -1,4 +1,4 @@
-# clipsync 文件复制粘贴设计（Linux X11 → Windows）
+# clipsync 文件复制粘贴设计（Linux X11 → Windows；反方向见第 12 节）
 
 > 状态：设计已评审通过，待实现。
 > 日期：2026-07-14
@@ -14,7 +14,7 @@
 
 | 维度 | 决定 |
 |---|---|
-| 方向 | **仅 Linux（远端源）→ Windows（本地目标）单向** |
+| 方向 | **仅 Linux（远端源）→ Windows（本地目标）单向**（2026-11-27 已补反方向，见第 12 节） |
 | 进度体验 | **方案① 全原生**：粘贴时才传字节（delayed rendering），Explorer 自己的进度框 |
 | 内容范围 | **多文件 + 递归文件夹 + GB 级大文件真流式** |
 | 安全 | **方案 B**：复用 lan-mouse 的 `authentication_key` 做握手认证；字节明文走线 |
@@ -22,7 +22,7 @@
 
 ### 明确不做（YAGNI）
 
-- 反向（Windows → Linux）文件粘贴。
+- ~~反向（Windows → Linux）文件粘贴。~~ 已实现，见第 12 节。
 - Wayland 原生应用复制文件的检测（待 X11 路径联调后再评估）。
 - 传输字节加密 / TLS（方案 C）。
 - 剪切（cut/move）语义——只做复制（`DROPEFFECT_COPY`）。
@@ -180,3 +180,52 @@ clipsync/src/
 - **数据端口选择与防火墙**：新数据监听端口的具体端口号 + connect.ps1/firewall 规则接入方式（实现时定）。
 - **STA COM owner 与现有 tokio 主循环的进程内共存**：clipsync 当前是 `#[tokio::main]` 单文件，需引入专用 STA 线程并理顺关停顺序。
 - **`windows` crate 对 `IDataObjectAsyncCapability` / `IEnumFORMATETC` 的 `#[implement]` 支持细节**：实现时对着官方文档核对 vtable 与线程模型。
+
+## 12. 反方向：Windows 复制 → Linux 粘贴（2026-11-27）
+
+Linux 文件管理器按**本地路径**粘贴，没有 Windows 那种「粘贴时才要字节」的延迟渲染，所以反方向做成
+**复制时就把字节推过去**，收齐后再把本地副本放上 Linux 剪贴板。数据端口仍只在 Linux 侧监听
+（`--file-data-port`），Windows 依旧只出站连接，防火墙/端口配置不变。
+
+```
+Windows（源）                          Linux（目标）
+1. 资源管理器复制 → 剪贴板有 CF_HDROP
+2. clipsync 轮询 GetClipboardSequenceNumber，
+   变了且有 CF_HDROP 才打开剪贴板读列表
+   → 递归建 manifest（同正方向）
+3. ── FILE_OFFER(manifest) ──▶
+                                       4. 校验 manifest、检查总大小上限，在
+                                          ~/.cache/clipsync/incoming/<session>/ 建目录树、
+                                          空文件；删掉旧 session 目录
+                                       ◀── 0x12 FILE_PULL(session) ──
+5. 对每个非空文件新开数据 TCP：
+   UPLOAD 握手 + 裸字节 ──▶             6. 写 <name>.clipsync-part，收满 size 字节后
+                                          改名；全部收齐 →
+   ◀── [u8 status=0] ──                 7. 用 wlr data-control 同时提供 text/uri-list
+                                          + x-special/gnome-copied-files 放上剪贴板
+```
+
+- **控制帧**：新增 `0x12 FILE_PULL`，payload = `u32 BE session_id`。Linux 收到 offer 且确有字节要收时回发；
+  全是目录/空文件时直接放剪贴板，不回 PULL。
+- **上传握手**（53 字节，与拉取握手 `DataReq` 等长）：
+  `[MAGIC "LMFU"][u8 ver][32B HMAC][u32 session][u32 file_id][u64 size]`，
+  HMAC 覆盖 `"LMFU"‖session‖file_id‖size`——魔数入签，抓到的拉取握手不能改魔数当上传重放。
+  Linux 回 `status`：0 开始收 / 1 session 不是当前接收的 / 2 file_id 或 size 对不上清单 / 3 建文件失败；
+  收满后再回一个 `0` 表示已落盘。
+- **大小上限**：`--max-incoming-mb`（默认 1024）。因为复制即传输，误复制一个大目录会立刻占网络和磁盘；
+  超过上限的 offer 直接不收（日志 `not receiving FILE_OFFER`）。
+- **被新复制顶替**：Windows 侧再复制别的东西时，旧会话的推送在下一个分块处中止；Linux 侧新 offer
+  整体替换待收清单，旧连接的写入因 session 不匹配作废，旧目录在下次 prepare 时清掉。
+- **为什么要 `x-special/gnome-copied-files`**：实测 dde-file-manager 6.6（treeland）只给 `text/uri-list`
+  时粘贴无反应，它靠 gnome 类型区分复制/剪切。`wl-copy` 一次只能提供一种类型，所以 Linux 侧用
+  `wayland-client` 直接实现 data-control 数据源同时给两种；没有 data-control 时退回 `xclip`/`wl-copy`
+  只给 gnome 类型。
+- **防回环**：
+  - Linux：记下放上剪贴板的那组路径的**无序** hash（deepin 剪贴板守护转存后顺序可能变），本机文件
+    轮询看到同一组路径就不再当成本机复制发回 Windows。
+  - Windows：我们自己放的 Linux offer 只有 `FileGroupDescriptorW`/`FileContents`，没有 `CF_HDROP`，
+    不会被当成本机复制；clipsync 启动时剪贴板里已有的内容不算新复制（只认序号变化）。
+  - Windows 重连后**不**重发上次的文件 offer（会触发整包重传）；Linux 重连会重发（它是按需拉取，零成本）。
+- **代码**：`file/detect_win.rs`（CF_HDROP 检测）、`file/upload.rs`（Windows 推送）、
+  `file/incoming.rs`（Linux 接收目录/清单）、`file/data_server.rs::handle_upload`（接收）、
+  `file/wl_selection.rs`（data-control 放剪贴板）。

@@ -33,6 +33,13 @@ tokio = { version = "1", features = [
 [dev-dependencies]
 tempfile = "3"
 
+# Windows → Linux 文件粘贴：用 wlr data-control 同时提供 text/uri-list 与
+# x-special/gnome-copied-files 两种类型（wl-copy 一次只能给一种，deepin 文件管理器
+# 只认后者）。wayland-client 默认纯 Rust 后端，不依赖 libwayland，musl 静态链接可用。
+[target.'cfg(unix)'.dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
 [target.'cfg(windows)'.dependencies]
 arboard = "3"
 # 高层 `windows` crate（含 `#[implement]` 能实现 COM 接口）供文件传输的

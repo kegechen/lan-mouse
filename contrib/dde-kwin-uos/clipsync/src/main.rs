@@ -38,24 +38,28 @@ use tokio::time::sleep;
 #[cfg(windows)]
 use clipsync::file::clipboard_owner::{run_owner, OwnerMsg};
 
-/// 文件帧转发句柄：Windows 上是发往 owner 线程的 `Sender`；其它平台为占位 `()`。
+/// 收到对端文件帧时的处理句柄。
 ///
-/// `handle_connection` 收到 FILE_OFFER/FILE_REVOKE 帧时经此转给 STA owner 线程；
-/// 非 Windows 侧（Linux 是发送方）不接收此类帧，故用零成本占位保持签名一致。
+/// Windows：FILE_OFFER/FILE_REVOKE 转给 STA owner 线程上剪贴板（Linux → Windows）；
+/// FILE_PULL 交给 `uploader` 把本机复制的文件推过去（Windows → Linux）。
 #[cfg(windows)]
-type FileSink = std::sync::mpsc::Sender<OwnerMsg>;
-#[cfg(not(windows))]
-type FileSink = ();
+#[derive(Clone)]
+struct FileSink {
+    owner: std::sync::mpsc::Sender<OwnerMsg>,
+    /// 未配置 --data-key 时为 `None`（不发本机文件 offer）
+    uploader: Option<Arc<clipsync::file::upload::Uploader>>,
+}
 
-/// 文件 offer 来源：Linux(unix) 发送侧是本机文件剪贴板轮询产出的 `Manifest`
-/// 通道（`watch`，始终保留最新一次复制的清单）；其它平台为占位 `()`。
+/// Linux：收到 Windows 的 FILE_OFFER 时准备接收；文件功能关闭（无 --data-key）时为 `None`。
+#[cfg(unix)]
+type FileSink = Option<Arc<clipsync::file::incoming::IncomingCtx>>;
+
+/// 本机文件 offer 来源：本机文件剪贴板轮询产出的 `Manifest` 通道（`watch`，始终保留
+/// 最新一次复制的清单）。两端都有：Linux 复制 → 发给 Windows，Windows 复制 → 发给 Linux。
 ///
 /// `handle_connection` 在 `select!` 里监听它，一旦本机复制了新文件就写
-/// FILE_OFFER(0x10) 帧给 peer。Windows 是接收侧、不产生 offer，故用零成本占位。
-#[cfg(unix)]
+/// FILE_OFFER(0x10) 帧给 peer。
 type FileOfferSource = watch::Receiver<Option<clipsync::proto::Manifest>>;
-#[cfg(not(unix))]
-type FileOfferSource = ();
 
 #[derive(Parser, Debug)]
 #[command(about = "Tiny bidirectional clipboard sync (text now, image planned)")]
@@ -83,6 +87,12 @@ struct Args {
     /// 数据连接 HMAC 共享密钥（与对端 authentication_key 一致）。空串仅用于测试，不安全。
     #[arg(long, default_value = "")]
     data_key: String,
+
+    /// （Linux 端）对端复制的文件总大小超过此值（MiB）就不自动接收。
+    /// Windows → Linux 是复制时就整体传过来（Linux 文件管理器粘贴不支持按需拉取），
+    /// 上限防止在 Windows 上随手复制个大文件就占满网络和磁盘。
+    #[arg(long, default_value_t = 1024)]
+    max_incoming_mb: u64,
 }
 
 // ===========================================================================
@@ -110,10 +120,8 @@ async fn write_frame(stream: &mut TcpStream, item: &ClipboardItem) -> std::io::R
 
 /// 取本机下一次文件 offer（供 `handle_connection` 的 `select!` 使用）。
 ///
-/// unix 发送侧：等 `watch` 通道产生新 `Manifest`；通道被关闭（轮询任务常驻，
-/// 正常不会发生）时退化为永挂，避免忙轮询。其它平台：永远挂起（Windows 是
-/// 接收侧，不产生 offer），使该 `select!` 分支永不触发。
-#[cfg(unix)]
+/// 等 `watch` 通道产生新 `Manifest`；通道被关闭（文件功能未启用时发送端被丢弃）
+/// 时退化为永挂，避免忙轮询。
 async fn next_file_offer(rx: &mut FileOfferSource) -> Option<clipsync::proto::Manifest> {
     if rx.changed().await.is_err() {
         std::future::pending::<()>().await;
@@ -121,9 +129,60 @@ async fn next_file_offer(rx: &mut FileOfferSource) -> Option<clipsync::proto::Ma
     rx.borrow().clone()
 }
 
-#[cfg(not(unix))]
-async fn next_file_offer(_rx: &mut FileOfferSource) -> Option<clipsync::proto::Manifest> {
-    std::future::pending::<Option<clipsync::proto::Manifest>>().await
+/// Windows → Linux：轮询本机剪贴板里资源管理器复制的文件，有新复制就建清单、
+/// 交给 `uploader` 记下待推送文件，并经 `offer_tx` 让控制连接发 FILE_OFFER。
+#[cfg(windows)]
+fn spawn_windows_file_poll(
+    uploader: Arc<clipsync::file::upload::Uploader>,
+    offer_tx: watch::Sender<Option<clipsync::proto::Manifest>>,
+    poll_ms: u64,
+) {
+    use clipsync::file::detect_win::{clipboard_seq, probe_clipboard_files, Probe};
+    tokio::spawn(async move {
+        // 启动前就在剪贴板里的内容不算新复制：否则每次重启 clipsync 都会把 Windows
+        // 剪贴板里的旧文件推一遍、把 Linux 剪贴板覆盖掉
+        let mut last_seq = Some(clipboard_seq());
+        let mut last_hash: Option<u64> = None;
+        let mut session: u32 = 0;
+        loop {
+            let seq = clipboard_seq();
+            if Some(seq) != last_seq {
+                match probe_clipboard_files() {
+                    Probe::Busy => {} // 剪贴板被占用：不记序号，下轮重试
+                    Probe::NotFiles => {
+                        last_seq = Some(seq);
+                        last_hash = None;
+                    }
+                    Probe::Files(paths) => {
+                        last_seq = Some(seq);
+                        let h = clipsync::file::manifest::files_hash(&paths);
+                        if Some(h) != last_hash {
+                            last_hash = Some(h);
+                            session = session.wrapping_add(1);
+                            let s = session;
+                            match tokio::task::spawn_blocking(move || {
+                                clipsync::file::manifest::build_manifest(s, &paths)
+                            })
+                            .await
+                            {
+                                Ok(built) => {
+                                    info!(
+                                        "local file copy: session {s}, {} entries",
+                                        built.manifest.entries.len()
+                                    );
+                                    uploader
+                                        .set_outgoing(s, clipsync::file::upload::files_to_push(&built));
+                                    let _ = offer_tx.send(Some(built.manifest));
+                                }
+                                Err(e) => warn!("build manifest failed: {e}"),
+                            }
+                        }
+                    }
+                }
+            }
+            sleep(Duration::from_millis(poll_ms)).await;
+        }
+    });
 }
 
 /// 读一帧的原始 `(type_byte, payload)`，由调用方按类型分发（Text/FileOffer/…）。
@@ -201,8 +260,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // 本机文件复制产生的 offer（两端各自的轮询任务发，handle_connection 转成 FILE_OFFER）
+    #[allow(unused_variables)] // 文件功能未启用时发送端不会被移走
+    let (file_offer_tx, file_offer_rx) = watch::channel::<Option<clipsync::proto::Manifest>>(None);
+
     // Windows：启动 STA 剪贴板 owner 线程 + 建 mpsc 通道；handle_connection 收到
     // FILE_OFFER/FILE_REVOKE 时经 file_sink 转给它。数据目标 = connect 主机 + 数据端口。
+    // 反方向（Windows → Linux）：轮询本机复制的文件发 offer，对端回 FILE_PULL 后推送。
     #[cfg(windows)]
     let file_sink: FileSink = {
         let (tx, rx) = std::sync::mpsc::channel::<OwnerMsg>();
@@ -221,26 +285,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.connect.is_none() && !key.is_empty() {
             warn!("Windows 应作为 --connect 端；--listen 模式下文件拉取 target 无法确定，文件粘贴将失败");
         }
-        std::thread::spawn(move || run_owner(rx, target, key));
+        {
+            let target = target.clone();
+            let key = key.clone();
+            std::thread::spawn(move || run_owner(rx, target, key));
+        }
         info!(
             "clipboard file-offer owner thread spawned (data target {}:{})",
             host, args.file_data_port
         );
-        tx
+        let uploader = if key.is_empty() {
+            None
+        } else {
+            let up = Arc::new(clipsync::file::upload::Uploader::new(target, key));
+            spawn_windows_file_poll(up.clone(), file_offer_tx, args.poll_ms);
+            Some(up)
+        };
+        FileSink { owner: tx, uploader }
     };
-    #[cfg(not(windows))]
-    let file_sink: FileSink = ();
 
-    // Linux(unix) 发送侧：起独立数据服务（0.0.0.0:file_data_port，HMAC=data_key）
-    // + 文件剪贴板轮询。轮询检测到新一组复制文件时递增 session、重建 manifest、
-    // 更新与 data_server 共享的 ServerState，并把 Manifest 经 watch 通道送
-    // handle_connection 发 FILE_OFFER。
+    // Linux(unix)：起独立数据服务（0.0.0.0:file_data_port，HMAC=data_key）。
+    // - 发送（Linux → Windows）：文件剪贴板轮询检测到新一组复制文件时递增 session、
+    //   重建 manifest、更新与 data_server 共享的 ServerState，并把 Manifest 经 watch
+    //   通道送 handle_connection 发 FILE_OFFER；Windows 粘贴时来数据端口按需拉。
+    // - 接收（Windows → Linux）：handle_connection 收到 FILE_OFFER 后经 IncomingCtx
+    //   建接收目录并回 FILE_PULL；Windows 推送到数据端口，收齐后放上本机剪贴板。
     #[cfg(unix)]
-    let file_offer_rx: FileOfferSource = {
-        use std::collections::HashMap;
-
-        let (file_offer_tx, file_offer_rx) =
-            watch::channel::<Option<clipsync::proto::Manifest>>(None);
+    let file_sink: FileSink = {
+        use clipsync::file::manifest::files_set_hash;
 
         // fail-closed：空 HMAC key 下任何主机都能伪造合法握手拉文件 → 不启用文件功能
         // （文本同步不受影响）。
@@ -250,13 +322,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // 与 data_server 共享：复制新文件组时递增 session_id 并替换 paths，
-        // 旧 session 的数据请求随即被拒（stale）。
+        // 旧 session 的数据请求随即被拒（stale）；incoming 记录正在接收的对端文件。
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
         let server_state = Arc::new(tokio::sync::Mutex::new(
-            clipsync::file::data_server::ServerState {
-                session_id: 0,
-                paths: HashMap::new(),
-            },
+            clipsync::file::data_server::ServerState::new(Some(done_tx.clone())),
         ));
+
+        // 防回环：刚从对端收来放上剪贴板的那组文件，本机轮询看到时别当成新复制发回去
+        let received_files: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
 
         // 数据服务：按需回传文件字节（Windows 粘贴时连本机此端口）
         if file_enabled {
@@ -278,13 +351,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 共享 state + 经通道送 offer。
         if file_enabled {
             let server_state = server_state.clone();
+            let received_files = received_files.clone();
             tokio::spawn(async move {
                 let mut session_counter: u32 = 0;
                 let mut last_files_hash: Option<u64> = None;
                 loop {
                     if let Some(paths) = clipsync::file::detect_x11::read_clipboard_files() {
                         let h = clipsync::file::detect_x11::files_hash(&paths);
-                        if Some(h) != last_files_hash {
+                        let from_peer =
+                            Some(files_set_hash(&paths)) == *received_files.lock().unwrap();
+                        if from_peer {
+                            last_files_hash = Some(h);
+                        } else if Some(h) != last_files_hash {
                             last_files_hash = Some(h);
                             session_counter += 1;
                             let built =
@@ -310,10 +388,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
-        file_offer_rx
+        // 对端文件收齐 → 放上本机剪贴板
+        if file_enabled {
+            let received_files = received_files.clone();
+            tokio::spawn(async move {
+                while let Some((session, roots)) = done_rx.recv().await {
+                    *received_files.lock().unwrap() = Some(files_set_hash(&roots));
+                    let n = roots.len();
+                    let r = tokio::task::spawn_blocking(move || {
+                        clipsync::file::wl_selection::write_clipboard_files(&roots)
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok(())) => info!(
+                            "files from peer are on clipboard: session {session}, {n} items"
+                        ),
+                        Ok(Err(e)) => warn!("put received files on clipboard failed: {e}"),
+                        Err(e) => warn!("clipboard task failed: {e}"),
+                    }
+                }
+            });
+        }
+
+        file_enabled.then(|| {
+            let base = clipsync::file::incoming::default_incoming_dir();
+            info!(
+                "receiving peer files into {} (limit {} MiB)",
+                base.display(),
+                args.max_incoming_mb
+            );
+            Arc::new(clipsync::file::incoming::IncomingCtx {
+                state: server_state,
+                base,
+                max_bytes: args.max_incoming_mb.saturating_mul(1 << 20),
+                done: done_tx,
+            })
+        })
     };
-    #[cfg(not(unix))]
-    let file_offer_rx: FileOfferSource = ();
 
     // 网络主循环：listen 或 connect，断开自动重连
     loop {
@@ -360,12 +471,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        #[allow(unused_mut)]
+        let mut offer_rx = file_offer_rx.clone();
+        // Windows 的文件 offer 不在重连时补发：补发会让 Linux 把同一批文件再整体传一遍、
+        // 并覆盖 Linux 当前剪贴板（Linux → Windows 方向是按需拉取，补发无传输开销，保留原行为）
+        #[cfg(windows)]
+        offer_rx.mark_unchanged();
         if let Err(e) = handle_connection(
             stream,
             clip_rx.clone(),
             last_hash.clone(),
             file_sink.clone(),
-            file_offer_rx.clone(),
+            offer_rx,
         )
         .await
         {
@@ -394,8 +511,6 @@ async fn handle_connection(
     file_sink: FileSink,
     mut file_offer_rx: FileOfferSource,
 ) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    let _ = &file_sink; // 占位句柄在非 Windows 未用
     let _ = stream.set_nodelay(true);
     loop {
         tokio::select! {
@@ -419,7 +534,7 @@ async fn handle_connection(
                     debug!("sent to peer (hash {h:x}, type 0x{:02x})", item.type_byte());
                 }
             }
-            // 本机文件剪贴板产生新 offer（仅 unix 发送侧会触发）→ 写 FILE_OFFER 帧
+            // 本机文件剪贴板产生新 offer → 写 FILE_OFFER 帧
             offer = next_file_offer(&mut file_offer_rx) => {
                 if let Some(manifest) = offer {
                     let bytes = manifest.to_json_bytes();
@@ -463,7 +578,8 @@ async fn handle_connection(
                         }
                         Err(e) => warn!("bad text frame: {e}"),
                     },
-                    // 0x10 FILE_OFFER：清单交 Windows owner 线程上剪贴板
+                    // 0x10 FILE_OFFER：Windows 交 owner 线程上剪贴板（按需拉取）；
+                    // Linux 建接收目录后回 FILE_PULL 让对端推送
                     0x10 => {
                         #[cfg(windows)]
                         match clipsync::proto::Manifest::from_json_bytes(&payload) {
@@ -477,29 +593,58 @@ async fn handle_connection(
                                         m.session_id,
                                         m.entries.len()
                                     );
-                                    if file_sink.send(OwnerMsg::SetOffer(m)).is_err() {
+                                    if file_sink.owner.send(OwnerMsg::SetOffer(m)).is_err() {
                                         warn!("owner thread gone; cannot set file offer");
                                     }
                                 }
                             },
                             Err(e) => warn!("bad FILE_OFFER manifest: {e}"),
                         }
-                        #[cfg(not(windows))]
-                        {
-                            let _ = &payload;
-                            debug!("ignoring FILE_OFFER on non-windows peer");
+                        #[cfg(unix)]
+                        match (&file_sink, clipsync::proto::Manifest::from_json_bytes(&payload)) {
+                            (None, _) => debug!("ignoring FILE_OFFER: file transfer disabled"),
+                            (Some(_), Err(e)) => warn!("bad FILE_OFFER manifest: {e}"),
+                            (Some(ctx), Ok(m)) => {
+                                let (session, n) = (m.session_id, m.entries.len());
+                                match ctx.accept_offer(m).await {
+                                    Ok(Some(s)) => {
+                                        info!("received FILE_OFFER: session {session}, {n} entries; pulling");
+                                        let pull = clipsync::proto::encode_pull(s);
+                                        if let Err(e) = write_raw_frame(&mut stream, 0x12, &pull).await {
+                                            warn!("write FILE_PULL failed: {e}");
+                                            return Err(e);
+                                        }
+                                    }
+                                    Ok(None) => info!(
+                                        "received FILE_OFFER: session {session}, {n} entries (nothing to transfer)"
+                                    ),
+                                    Err(why) => warn!("not receiving FILE_OFFER session {session}: {why}"),
+                                }
+                            }
                         }
                     }
                     // 0x11 FILE_REVOKE：清空 Windows 剪贴板文件 offer
                     0x11 => {
                         #[cfg(windows)]
                         {
-                            if file_sink.send(OwnerMsg::Clear).is_err() {
+                            if file_sink.owner.send(OwnerMsg::Clear).is_err() {
                                 warn!("owner thread gone; cannot clear file offer");
                             }
                         }
                         #[cfg(not(windows))]
                         debug!("ignoring FILE_REVOKE on non-windows peer");
+                    }
+                    // 0x12 FILE_PULL：对端准备好接收本机复制的文件 → 后台推送
+                    0x12 => {
+                        let session = clipsync::proto::decode_pull(&payload);
+                        #[cfg(windows)]
+                        match (&file_sink.uploader, session) {
+                            (Some(up), Some(s)) => up.start(s),
+                            (None, _) => debug!("ignoring FILE_PULL: file transfer disabled"),
+                            (_, None) => warn!("bad FILE_PULL frame ({} bytes)", payload.len()),
+                        }
+                        #[cfg(not(windows))]
+                        debug!("ignoring FILE_PULL on non-windows peer (session {session:?})");
                     }
                     other => warn!(
                         "unknown frame type 0x{other:02x} ({} bytes) ignored",

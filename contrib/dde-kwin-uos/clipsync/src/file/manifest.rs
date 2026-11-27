@@ -82,10 +82,39 @@ fn walk(
     }
 }
 
+/// 一组复制路径的 hash（轮询去重，避免同一次复制重复发 offer）。FNV-1a，顺序敏感。
+pub fn files_hash(paths: &[PathBuf]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for p in paths {
+        for &b in p.as_os_str().as_encoded_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 与顺序无关的 `files_hash`：剪贴板守护转存后条目顺序可能变，防回环比对用它。
+pub fn files_set_hash(paths: &[PathBuf]) -> u64 {
+    let mut sorted = paths.to_vec();
+    sorted.sort();
+    files_hash(&sorted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn set_hash_ignores_order() {
+        let a = vec![PathBuf::from("/x/a"), PathBuf::from("/x/b")];
+        let b = vec![PathBuf::from("/x/b"), PathBuf::from("/x/a")];
+        assert_ne!(files_hash(&a), files_hash(&b));
+        assert_eq!(files_set_hash(&a), files_set_hash(&b));
+    }
 
     #[test]
     fn walk_dir_produces_relpaths_and_dir_entries() {

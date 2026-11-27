@@ -114,19 +114,8 @@ fn read_x11_files() -> Option<Vec<PathBuf>> {
     }
 }
 
-/// uri-list 内容 hash（去重，避免同一复制重复 offer）。FNV-1a。
-pub fn files_hash(paths: &[PathBuf]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for p in paths {
-        for &b in p.as_os_str().as_encoded_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
+/// uri-list 内容 hash（去重，避免同一复制重复 offer）；实现与 Windows 侧共用。
+pub use crate::file::manifest::files_hash;
 
 // ===========================================================================
 // Tests

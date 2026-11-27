@@ -4,19 +4,28 @@
 //! 集成测试在任意平台（含 Windows）跑得通。握手认证走 HMAC-SHA256
 //! （见 `crate::proto::DataReq`），并校验 session_id 防旧会话串读。
 //!
-//! 线上时序：
+//! 线上时序（拉取，Linux → Windows）：
 //! 1. 客户端连上 → 发 53 字节握手 `DataReq::encode`
 //! 2. 服务端 `decode_and_verify`：HMAC 不过 → 静默断连（不回 status）
 //! 3. session/file 校验：不匹配 → 回单字节非零 status 后断
 //! 4. OK → 回 status=0，然后从 `offset` 起用固定 256KB 缓冲 pump 到 EOF
+//!
+//! 推送（Windows → Linux）：握手换成 `UploadReq`（魔数 `LMFU`，同为 53 字节）。
+//! 校验通过回 status=0 → 对端发恰好 `size` 字节 → 写 `.part` 后改名 → 回 status=0 确认。
+//! 该 session 的文件全部到齐后经 `incoming_done` 通知剪贴板写入任务。
 
-use crate::proto::DataReq;
+use crate::file::incoming::{DoneSender, Incoming};
+use crate::proto::{DataReq, UploadReq, UPLOAD_MAGIC};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+
+/// 推送数据流单次读超时：对端停住不发也不断时及时放弃，别永久占住连接。
+const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 数据服务共享状态：当前有效 session 及其 file_id → 绝对路径映射。
 ///
@@ -25,6 +34,21 @@ use tokio::sync::Mutex;
 pub struct ServerState {
     pub session_id: u32,
     pub paths: HashMap<u32, PathBuf>,
+    /// Windows → Linux：正在接收的 session（新 offer 到来时整体替换）
+    pub incoming: Option<Incoming>,
+    /// 接收完成通知（未启用推送接收时为 `None`）
+    pub incoming_done: Option<DoneSender>,
+}
+
+impl ServerState {
+    pub fn new(incoming_done: Option<DoneSender>) -> Self {
+        Self {
+            session_id: 0,
+            paths: HashMap::new(),
+            incoming: None,
+            incoming_done,
+        }
+    }
 }
 
 /// 接受数据连接的主循环：每个连接派生一个 task 走 `handle`。
@@ -64,6 +88,9 @@ async fn handle(
             return Ok(());
         }
     };
+    if &hs[0..4] == UPLOAD_MAGIC {
+        return handle_upload(sock, &hs, state, &key).await;
+    }
     let req = match DataReq::decode_and_verify(&hs, &key) {
         Ok(r) => r,
         Err(e) => {
@@ -112,6 +139,116 @@ async fn handle(
     Ok(())
 }
 
+/// 接收一个推送文件。status：1 = session 不对，2 = 文件不在待收清单/大小不符，
+/// 3 = 本地建文件失败；0 = 可以发 / 已落盘。
+async fn handle_upload(
+    mut sock: TcpStream,
+    hs: &[u8],
+    state: Arc<Mutex<ServerState>>,
+    key: &[u8],
+) -> std::io::Result<()> {
+    let req = match UploadReq::decode_and_verify(hs, key) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("upload handshake reject: {e}");
+            return Ok(()); // 认证失败直接断，不回 status
+        }
+    };
+    let dest = {
+        let st = state.lock().await;
+        let Some(inc) = st.incoming.as_ref().filter(|i| i.session_id == req.session_id) else {
+            drop(st);
+            let _ = sock.write_u8(1).await;
+            return Ok(());
+        };
+        match inc.files.get(&req.file_id) {
+            Some((p, size)) if *size == req.size => p.clone(),
+            _ => {
+                drop(st);
+                let _ = sock.write_u8(2).await;
+                return Ok(());
+            }
+        }
+    };
+    let part = {
+        let mut name = dest.file_name().unwrap_or_default().to_os_string();
+        name.push(".clipsync-part");
+        dest.with_file_name(name)
+    };
+    let mut file = match tokio::fs::File::create(&part).await {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!("create {}: {e}", part.display());
+            let _ = sock.write_u8(3).await;
+            return Ok(());
+        }
+    };
+    sock.write_u8(0).await?;
+
+    let received = receive_exact(&mut sock, &mut file, req.size).await;
+    drop(file);
+    if let Err(e) = received {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e);
+    }
+
+    // 落盘：仍是当前 session 才改名（期间来了新 offer 就丢弃）
+    let mut guard = state.lock().await;
+    let st = &mut *guard;
+    let Some(inc) = st
+        .incoming
+        .as_mut()
+        .filter(|i| i.session_id == req.session_id)
+    else {
+        drop(guard);
+        let _ = tokio::fs::remove_file(&part).await;
+        return Ok(());
+    };
+    tokio::fs::rename(&part, &dest).await?;
+    inc.files.remove(&req.file_id);
+    let done = if inc.files.is_empty() {
+        Some((inc.session_id, inc.roots.clone(), st.incoming_done.clone()))
+    } else {
+        None
+    };
+    drop(guard);
+    let _ = sock.write_u8(0).await;
+    if let Some((session, roots, Some(tx))) = done {
+        let _ = tx.send((session, roots));
+    }
+    Ok(())
+}
+
+async fn receive_exact(
+    sock: &mut TcpStream,
+    file: &mut tokio::fs::File,
+    size: u64,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = match tokio::time::timeout(UPLOAD_READ_TIMEOUT, sock.read(&mut buf[..want])).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upload stalled",
+                ))
+            }
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("upload ended early, {remaining} bytes missing"),
+            ));
+        }
+        file.write_all(&buf[..n]).await?;
+        remaining -= n as u64;
+    }
+    file.flush().await
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -131,10 +268,10 @@ mod tests {
         session: u32,
         key: Vec<u8>,
     ) -> u16 {
-        let state = Arc::new(Mutex::new(ServerState {
-            session_id: session,
-            paths,
-        }));
+        let mut st = ServerState::new(None);
+        st.session_id = session;
+        st.paths = paths;
+        let state = Arc::new(Mutex::new(st));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(serve(listener, state, key));
@@ -196,5 +333,61 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(s3.read_u8().await.unwrap(), 0);
+    }
+
+    /// Windows → Linux：offer → 建目录 → 推送 → 全部到齐通知；旧 session 推送被拒。
+    #[tokio::test]
+    async fn upload_roundtrip_notifies_when_complete() {
+        use crate::file::incoming::IncomingCtx;
+        use crate::file::manifest::build_manifest;
+        use crate::file::upload::{files_to_push, push_session};
+        use std::sync::atomic::AtomicU32;
+
+        // 发送侧（模拟 Windows）：一个目录 + 一个大于缓冲区的文件 + 空文件
+        let src = tempfile::tempdir().unwrap();
+        let folder = src.path().join("folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(folder.join("sub").join("big.bin"), &big).unwrap();
+        std::fs::write(folder.join("empty"), b"").unwrap();
+        let top = src.path().join("top.txt");
+        std::fs::write(&top, b"hello").unwrap();
+        let built = build_manifest(4, &[folder, top]);
+
+        // 接收侧（模拟 Linux）
+        let dst = tempfile::tempdir().unwrap();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(ServerState::new(Some(done_tx.clone()))));
+        let key = b"k".to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(serve(listener, state.clone(), key.clone()));
+        let ctx = IncomingCtx {
+            state: state.clone(),
+            base: dst.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            done: done_tx,
+        };
+        let session = ctx.accept_offer(built.manifest.clone()).await.unwrap();
+        assert_eq!(session, Some(4));
+
+        // 推错 session：对端拒绝
+        let files = files_to_push(&built);
+        assert_eq!(files.len(), 2);
+        let stale = AtomicU32::new(3);
+        assert!(push_session(&target, &key, 3, &files, &stale).await.is_err());
+
+        let current = AtomicU32::new(4);
+        push_session(&target, &key, 4, &files, &current).await.unwrap();
+        let (s, roots) = done_rx.recv().await.unwrap();
+        let base = dst.path().join("4");
+        assert_eq!(s, 4);
+        assert_eq!(roots, vec![base.join("folder"), base.join("top.txt")]);
+        assert_eq!(
+            std::fs::read(base.join("folder").join("sub").join("big.bin")).unwrap(),
+            big
+        );
+        assert_eq!(std::fs::read(base.join("top.txt")).unwrap(), b"hello");
+        assert!(base.join("folder").join("empty").is_file());
     }
 }

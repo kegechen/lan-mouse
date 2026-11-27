@@ -11,13 +11,25 @@
 //!   `text/uri-list`、解析 `file://` 本地路径、内容去重 hash。
 //!
 //! 其余平台子模块（clipboard_owner）为 Windows 接收侧。
+//!
+//! 反方向（Windows → Linux）：
+//! - `detect_win`（`#[cfg(windows)]`）：检测资源管理器复制的 `CF_HDROP`。
+//! - `upload`：Windows 收到 FILE_PULL 后把文件逐个推到 Linux 数据端口（跨平台）。
+//! - `incoming`：Linux 收到 offer 后建接收目录、记待收清单（跨平台纯逻辑）。
+//! - `wl_selection`（`#[cfg(unix)]`）：收齐后用 data-control 把文件放上剪贴板。
 
 #[cfg(windows)]
 pub mod clipboard_owner;
 #[cfg(windows)]
 pub mod data_object;
 pub mod data_server;
+#[cfg(windows)]
+pub mod detect_win;
 #[cfg(unix)]
 pub mod detect_x11;
+pub mod incoming;
 pub mod manifest;
 pub mod net_stream;
+pub mod upload;
+#[cfg(unix)]
+pub mod wl_selection;

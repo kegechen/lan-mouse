@@ -289,10 +289,10 @@ mod tests {
     ) -> u16 {
         let mut paths = HashMap::new();
         paths.insert(file_id, path);
-        let state = Arc::new(Mutex::new(ServerState {
-            session_id: session,
-            paths,
-        }));
+        let mut st = ServerState::new(None);
+        st.session_id = session;
+        st.paths = paths;
+        let state = Arc::new(Mutex::new(st));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(serve(listener, state, key));
@@ -398,7 +398,10 @@ mod com_e2e {
     async fn spawn_server(path: std::path::PathBuf, session: u32, file_id: u32, key: Vec<u8>) -> u16 {
         let mut paths = HashMap::new();
         paths.insert(file_id, path);
-        let state = Arc::new(Mutex::new(ServerState { session_id: session, paths }));
+        let mut st = ServerState::new(None);
+        st.session_id = session;
+        st.paths = paths;
+        let state = Arc::new(Mutex::new(st));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(serve(listener, state, key));

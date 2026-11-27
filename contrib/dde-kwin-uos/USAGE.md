@@ -141,9 +141,27 @@ D:\src\
 - UOS 任意 GUI app 复制 → ~500ms 内 Windows 剪贴板自动更新
 - 不会循环 echo（用 FNV hash 去重）
 - 协议：`[u8 type][u32 BE length][N bytes payload]` TLV 帧
-- 当前 `type=0x01` 仅支持文本；`0x02` PNG image / `0x03` files 已预留扩展点
+- 文本 `type=0x01`；文件用 `0x10` OFFER / `0x11` REVOKE / `0x12` PULL 控制帧（见下文），`0x02` PNG image 预留
 
 **端口**：4243 (TCP)。`-ClipsyncPort N` 可改。`-NoClipsync` 禁用。
+
+### 文件复制粘贴（双向）
+
+文件字节走 UOS 上的数据端口（`--file-data-port`，connect.ps1 默认 4645），两个方向都由 Windows 主动连过去，
+握手用 lan-mouse 的认证 key 做 HMAC。
+
+- **UOS 复制 → Windows 粘贴**：Windows 剪贴板上只放文件清单，**粘贴时才按需拉字节**，资源管理器显示
+  原生复制进度框。
+- **Windows 复制 → UOS 粘贴**：Linux 文件管理器按本地路径粘贴、没有延迟渲染，所以**复制时就把文件推到
+  UOS**，落在 `~/.cache/clipsync/incoming/<会话号>/`，收齐后才放上 UOS 剪贴板（同时提供
+  `text/uri-list` 和 `x-special/gnome-copied-files`，dde-file-manager 只认后者）。大文件要等传完才能粘贴，
+  UOS 日志出现 `files from peer are on clipboard` 即可。
+  - 单次总量上限 `--max-incoming-mb`（默认 1024 MiB），超过的复制不传；
+  - 只保留最近一次的接收目录，下次复制时清掉旧的；
+  - 传输途中又复制了别的，旧的推送会中止，以最新一次为准。
+
+排查看日志：Windows `clipsync-stderr.log` 里的 `local file copy` / `pushed session`，UOS `/tmp/clipsync.log`
+里的 `received FILE_OFFER` / `files from peer are on clipboard`。
 
 **协议扩展（图片/文件）**：改 4 个地方
 1. `clipsync/src/main.rs::ClipboardItem` enum 加 variant
