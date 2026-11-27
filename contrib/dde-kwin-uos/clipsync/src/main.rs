@@ -11,28 +11,30 @@
 //!
 //! type:
 //!   - `0x01` = UTF-8 text
-//!   - `0x02` = PNG image    (RESERVED, not yet implemented)
-//!   - `0x03` = files list   (RESERVED, not yet implemented)
+//!   - `0x02` = PNG image（≤ 64 MiB；其它帧 ≤ 16 MiB）
+//!   - `0x03` = files list   (RESERVED, not used — 文件走 0x10..0x12)
+//!   - `0x10`/`0x11`/`0x12` = FILE_OFFER / FILE_REVOKE / FILE_PULL
 //!
 //! ## 扩展点
 //!
 //! 添加新 clipboard 类型时改 4 个地方：
 //! 1. `ClipboardItem` enum 加 variant
 //! 2. `ClipboardItem::type_byte()` / `payload()` 加分支
-//! 3. `parse_frame()` 加 type 分支
-//! 4. `read_local_clipboard()` / `write_local_clipboard()` 加平台实现
+//! 3. `handle_connection()` 收帧处加 type 分支
+//! 4. `LocalClipboard::read()` / `write_local_clipboard()` 加平台实现
 //!
-//! 文本剪贴板逻辑（`ClipboardItem` 及平台 read/write）已抽到
-//! `clipboard_text` 模块；文件传输协议/清单在 `proto` / `file`。
+//! 剪贴板条目与平台读写在 `clipboard_text`，图片编解码在 `clipboard_image`；
+//! 文件传输协议/清单在 `proto` / `file`。
 
 use clap::Parser;
-use clipsync::clipboard_text::{read_local_clipboard, write_local_clipboard, ClipboardItem};
+use clipsync::clipboard_image::MAX_PNG_BYTES;
+use clipsync::clipboard_text::{write_local_clipboard, ClipboardItem, LocalClipboard, LocalRead};
 use log::{debug, error, info, warn};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
 
 #[cfg(windows)]
@@ -62,7 +64,7 @@ type FileSink = Option<Arc<clipsync::file::incoming::IncomingCtx>>;
 type FileOfferSource = watch::Receiver<Option<clipsync::proto::Manifest>>;
 
 #[derive(Parser, Debug)]
-#[command(about = "Tiny bidirectional clipboard sync (text now, image planned)")]
+#[command(about = "Tiny bidirectional clipboard sync (text, images, files)")]
 struct Args {
     /// 监听模式：listen 在指定地址等对端连接（被动端，如 UOS）
     #[arg(long, value_name = "IP:PORT", group = "mode")]
@@ -100,22 +102,34 @@ struct Args {
 // ===========================================================================
 
 /// 写一帧任意 `type/payload`（线上格式 `[u8 type][u32 BE len][payload]`）。
-/// 文本帧与 FILE_OFFER 帧都走它，保证线上编码一致。
-async fn write_raw_frame(
-    stream: &mut TcpStream,
+/// 文本 / 图片 / FILE_OFFER 帧都走它，保证线上编码一致。
+async fn write_raw_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     type_byte: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(5 + payload.len());
-    buf.push(type_byte);
-    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    buf.extend_from_slice(payload);
-    stream.write_all(&buf).await?;
+    let mut head = [0u8; 5];
+    head[0] = type_byte;
+    head[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    stream.write_all(&head).await?;
+    // 图片帧几 MB，别为了拼帧头再拷一遍
+    stream.write_all(payload).await?;
     stream.flush().await
 }
 
-async fn write_frame(stream: &mut TcpStream, item: &ClipboardItem) -> std::io::Result<()> {
-    write_raw_frame(stream, item.type_byte(), &item.payload()).await
+async fn write_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    item: &ClipboardItem,
+) -> std::io::Result<()> {
+    write_raw_frame(stream, item.type_byte(), item.payload()).await
+}
+
+/// 单帧上限：图片帧放宽到 [`MAX_PNG_BYTES`]，其它帧仍是 16 MiB。
+fn frame_limit(type_byte: u8) -> usize {
+    match type_byte {
+        0x02 => MAX_PNG_BYTES,
+        _ => 16 * 1024 * 1024,
+    }
 }
 
 /// 取本机下一次文件 offer（供 `handle_connection` 的 `select!` 使用）。
@@ -185,19 +199,31 @@ fn spawn_windows_file_poll(
     });
 }
 
-/// 读一帧的原始 `(type_byte, payload)`，由调用方按类型分发（Text/FileOffer/…）。
-async fn read_raw_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+/// 读一帧的原始 `(type_byte, payload)`，由调用方按类型分发（Text/Image/FileOffer/…）。
+///
+/// 不是 cancel-safe 的（读到一半被取消，帧就断在中间了），所以只在专门的读任务里调用，
+/// 不能直接放进 `select!`：图片帧要好几秒才收完，期间本机剪贴板一变就会把它打断。
+async fn read_raw_frame<R: AsyncRead + Unpin>(stream: &mut R) -> std::io::Result<(u8, Vec<u8>)> {
     let type_byte = stream.read_u8().await?;
     let len = stream.read_u32().await? as usize;
-    if len > 16 * 1024 * 1024 {
+    if len > frame_limit(type_byte) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("frame too large: {len}"),
+            format!("frame too large: {len} (type 0x{type_byte:02x})"),
         ));
     }
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
     Ok((type_byte, buf))
+}
+
+/// 连接结束时停掉读任务（它持有读半边，停掉后 socket 才真正关闭）。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// 控制连接认证用的一次性 nonce：wall-clock 纳秒(8B) + 进程内递增计数(8B)，
@@ -237,23 +263,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_hash = last_hash.clone();
         let poll_ms = args.poll_ms;
         tokio::spawn(async move {
+            let mut local = LocalClipboard::new();
             let mut last_seen: Option<u64> = None;
             loop {
-                if let Some(item) = read_local_clipboard() {
-                    let h = item.hash();
-                    let synced_h = *last_hash.lock().unwrap();
-                    // 跳过自己刚 write 进去的（peer 推过来的，会触发 read 检测到）
-                    if Some(h) == synced_h {
-                        last_seen = Some(h);
-                    } else if Some(h) != last_seen {
-                        debug!("local clipboard changed (hash {h:x})");
-                        last_seen = Some(h);
-                        let _ = clip_tx.send(Some(item));
+                // 读剪贴板会起子进程 / 解码图片，挪出 async 线程跑
+                match tokio::task::block_in_place(|| local.read()) {
+                    LocalRead::Item(item) => {
+                        let h = item.hash();
+                        let synced_h = *last_hash.lock().unwrap();
+                        // 跳过自己刚 write 进去的（peer 推过来的，会触发 read 检测到）
+                        if Some(h) == synced_h {
+                            last_seen = Some(h);
+                        } else if Some(h) != last_seen {
+                            match &item {
+                                ClipboardItem::Image(img) => info!("local image copied: {img:?}"),
+                                ClipboardItem::Text(_) => debug!("local clipboard changed (hash {h:x})"),
+                            }
+                            last_seen = Some(h);
+                            let _ = clip_tx.send(Some(item));
+                        }
                     }
-                } else {
-                    // 剪贴板变成空 / 图片 / 文件：清掉记录，之后再复制同一段文本也要重新同步
-                    // （否则「复制 abc → 复制文件 → 再复制 abc」第二次 abc 不会发出去）
-                    last_seen = None;
+                    LocalRead::Unchanged => {}
+                    LocalRead::Empty => {
+                        // 剪贴板变成空 / 文件 / 不支持的格式：清掉记录，之后再复制同一段文本也要
+                        // 重新同步（否则「复制 abc → 复制文件 → 再复制 abc」第二次 abc 不会发出去）
+                        last_seen = None;
+                    }
                 }
                 sleep(Duration::from_millis(poll_ms)).await;
             }
@@ -505,13 +540,26 @@ async fn connect_one(addr: &str) -> std::io::Result<TcpStream> {
 }
 
 async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     mut clip_rx: watch::Receiver<Option<ClipboardItem>>,
     last_hash: Arc<Mutex<Option<u64>>>,
     file_sink: FileSink,
     mut file_offer_rx: FileOfferSource,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
+    // 读半边交给专门的任务，收到的帧经通道送进来（通道 recv 是 cancel-safe 的）。
+    // 写半边留在这里：发几 MB 的图片时本循环卡在写上，读任务照样在收，两端同时发大图也不会互相堵死。
+    let (mut rd, mut stream) = stream.into_split();
+    let (frame_tx, mut frame_rx) = mpsc::channel::<std::io::Result<(u8, Vec<u8>)>>(4);
+    let _reader = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let r = read_raw_frame(&mut rd).await;
+            let failed = r.is_err();
+            if frame_tx.send(r).await.is_err() || failed {
+                break;
+            }
+        }
+    }));
     loop {
         tokio::select! {
             // 本地 clipboard 变了 → 写到 peer
@@ -527,11 +575,18 @@ async fn handle_connection(
                             continue;
                         }
                     }
+                    let started = std::time::Instant::now();
                     if let Err(e) = write_frame(&mut stream, &item).await {
                         warn!("write_frame failed: {e}");
                         return Err(e);
                     }
-                    debug!("sent to peer (hash {h:x}, type 0x{:02x})", item.type_byte());
+                    match &item {
+                        ClipboardItem::Image(img) => info!(
+                            "sent image to peer: {img:?} in {} ms",
+                            started.elapsed().as_millis()
+                        ),
+                        ClipboardItem::Text(_) => debug!("sent to peer (hash {h:x}, type 0x01)"),
+                    }
                 }
             }
             // 本机文件剪贴板产生新 offer → 写 FILE_OFFER 帧
@@ -560,7 +615,13 @@ async fn handle_connection(
                 }
             }
             // peer 推来一帧 → 按类型分发
-            r = read_raw_frame(&mut stream) => {
+            r = frame_rx.recv() => {
+                let Some(r) = r else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "frame reader stopped",
+                    ));
+                };
                 let (type_byte, payload) = r?;
                 match type_byte {
                     // 0x01 文本：写本地剪贴板（原有路径，行为不变）
@@ -578,6 +639,24 @@ async fn handle_connection(
                         }
                         Err(e) => warn!("bad text frame: {e}"),
                     },
+                    // 0x02 图片：解码 + 写剪贴板放到阻塞线程（4K 截图要几十上百毫秒）
+                    0x02 => {
+                        let n = payload.len();
+                        let last_hash = last_hash.clone();
+                        let started = std::time::Instant::now();
+                        let r = tokio::task::spawn_blocking(move || {
+                            clipsync::clipboard_image::apply_incoming(payload, &last_hash)
+                        })
+                        .await;
+                        match r {
+                            Ok(Ok((w, h))) => info!(
+                                "received image from peer: {w}x{h}, {n} bytes PNG, on clipboard in {} ms",
+                                started.elapsed().as_millis()
+                            ),
+                            Ok(Err(e)) => warn!("image from peer ({n} bytes) not applied: {e}"),
+                            Err(e) => warn!("image clipboard task failed: {e}"),
+                        }
+                    }
                     // 0x10 FILE_OFFER：Windows 交 owner 线程上剪贴板（按需拉取）；
                     // Linux 建接收目录后回 FILE_PULL 让对端推送
                     0x10 => {

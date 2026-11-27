@@ -7,9 +7,12 @@
 name = "clipsync"
 version = "0.1.0"
 edition = "2021"
-description = "Tiny bidirectional text clipboard sync between Windows and Linux/Wayland"
+description = "Tiny bidirectional clipboard sync (text, images, files) between Windows and Linux/Wayland"
 
 [dependencies]
+# 位图剪贴板：线上统一传 PNG，两端解码算像素 hash（防回传）、Windows 写剪贴板要 RGBA。
+# 只开 png 编解码；Windows 上 arboard 已经依赖同一个 image（png + bmp），不会多编一份。
+image = { version = "0.25", default-features = false, features = ["png"] }
 clap = { version = "4", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
@@ -68,3 +71,18 @@ windows-core = "0.62.2"
 strip = true
 lto = "thin"
 opt-level = "z"
+
+# 图片编解码按速度优化：整体 opt-level="z" 下 4K 截图的 PNG 压缩/解压要慢好几倍，
+# 而这几个 crate 体积不大
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
