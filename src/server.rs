@@ -640,3 +640,13 @@ fn to_capture_pos(pos: Position) -> input_capture::Position {
         Position::Bottom => input_capture::Position::Bottom,
     }
 }
+
+/// edge of this screen a peer at `pos` is reached through
+fn fx_edge(pos: Position) -> edge_fx::Edge {
+    match pos {
+        Position::Left => edge_fx::Edge::Left,
+        Position::Right => edge_fx::Edge::Right,
+        Position::Top => edge_fx::Edge::Top,
+        Position::Bottom => edge_fx::Edge::Bottom,
+    }
+}

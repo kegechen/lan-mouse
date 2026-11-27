@@ -308,6 +308,11 @@ async fn handle_edge_return_event(
                 log::warn!("sender channel closed → exiting capture loop");
                 return Ok(false);
             }
+            // 光标从这条边离开本机：液体沿边摊开（位置由 capture 后端经 edge_fx::seen 报告）
+            edge_fx::post(edge_fx::Event::Spread {
+                edge: super::fx_edge(edge),
+                at: None,
+            });
         }
     }
     Ok(true)

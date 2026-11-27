@@ -1,0 +1,42 @@
+[package]
+name = "edge-fx"
+description = "liquid edge-crossing overlay effect used by lan-mouse"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+log = "0.4.22"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
+wayland-client = { version = "0.31.1", optional = true }
+wayland-protocols = { version = "0.32.1", features = ["client", "unstable"], optional = true }
+wayland-protocols-wlr = { version = "0.3.1", features = ["client"], optional = true }
+x11rb = { version = "0.13", optional = true, features = ["shape", "randr", "image", "resource_manager"] }
+libc = { version = "0.2.148", optional = true }
+
+[dev-dependencies]
+env_logger = "0.11.3"
+
+[features]
+default = ["wayland", "x11"]
+wayland = [
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-protocols-wlr",
+    "dep:libc",
+]
+# pure Rust X11 protocol (x11rb): no libX11 needed, works from static binaries
+x11 = ["dep:x11rb", "dep:libc"]

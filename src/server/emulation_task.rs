@@ -161,8 +161,21 @@ async fn handle_incoming_event(
         }
         (ProtoEvent::Enter(_), _) => {
             log::info!("got Enter from {addr} → state=Receiving (this releases pointer back to Windows)");
-            if edge_return {
-                server.edge_return.borrow_mut().entered(handle, Instant::now());
+            // 对端每个事件都会重发 Enter 直到收到 Ack：只有第一次算"控制权到了这边"
+            let fresh = if edge_return {
+                server.edge_return.borrow_mut().entered(handle, Instant::now())
+            } else {
+                !matches!(server.get_state(), State::Receiving)
+            };
+            if fresh {
+                // 液滴从朝向对端的那条边冒出来（光标离边太远就不播）
+                let pos = server.client_manager.borrow().get(handle).map(|(c, _)| c.pos);
+                if let Some(pos) = pos {
+                    edge_fx::post(edge_fx::Event::Emerge {
+                        edge: super::fx_edge(pos),
+                        at: None,
+                    });
+                }
             }
             server.set_state(State::Receiving);
             let _ = sender_tx.send((ProtoEvent::Ack(0), addr));

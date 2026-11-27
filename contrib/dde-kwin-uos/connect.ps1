@@ -45,7 +45,7 @@
     禁用剪贴板同步 daemon。
 
 .PARAMETER DemoIndicator
-    边缘 indicator 用不透明红色 + 永久显示，方便远程截屏调试。
+    边缘液体动画在主屏右边缘循环演示（靠近、被吸收、摊开、冒出、取消），方便远程截屏调试。
 
 .PARAMETER Setup
     强制进入交互配置向导（即使已有 .connect-config.json）。
@@ -168,7 +168,7 @@ function Show-Help {
     Write-Host "    -AuthKey key        两端共享认证 key（默认自动生成并存盘，全部远端共享）"
     Write-Host "    -ClipsyncPort n     剪贴板同步 TCP 端口（默认 4243）"
     Write-Host "    -NoClipsync         关闭剪贴板同步"
-    Write-Host "    -DemoIndicator      边缘 indicator 常显，方便远程截屏调试"
+    Write-Host "    -DemoIndicator      边缘液体动画循环演示，方便远程截屏调试"
     Write-Host ""
     Write-Host "  新增一台远端（脚本自动加进 .connect-config.json，无需手动编辑）：" -ForegroundColor White
     Write-Host "    .\connect.ps1 -Target iflytek@192.168.137.33                  自动挑空闲方向"
@@ -1240,7 +1240,7 @@ function Start-LocalDaemon {
     # demo 模式：indicator 启动后一直显示在屏幕左中，进度条循环动画，远程截图查看
     if ($DemoIndicator) { $env:LAN_MOUSE_INDICATOR_DEMO = "1" } else { Remove-Item Env:LAN_MOUSE_INDICATOR_DEMO -ErrorAction SilentlyContinue }
     Write-Sub ("dwell time = " + $script:ResolvedDwellMs + " ms  (RUST_LOG=info,input_capture=debug)")
-    if ($DemoIndicator) { Write-Sub "INDICATOR DEMO MODE: 永久显示在屏幕左中，进度条 1.5s 循环" }
+    if ($DemoIndicator) { Write-Sub "EDGE FX DEMO MODE: 在主屏右边缘循环播放液体动画（不响应真实鼠标）" }
     Start-Process -FilePath $WinExe `
                   -ArgumentList @('-d','-c',$WinCfg) `
                   -WindowStyle Hidden `

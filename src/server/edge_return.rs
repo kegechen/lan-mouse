@@ -80,12 +80,16 @@ pub(crate) struct EdgeReturn {
 }
 
 impl EdgeReturn {
-    /// `handle` 越界进入本机（发来 `Enter`）。
-    pub(crate) fn entered(&mut self, handle: ClientHandle, now: Instant) {
+    /// `handle` 越界进入本机（发来 `Enter`）。对端在收到 `Ack` 前每个事件都重发
+    /// `Enter`：返回 `true` 表示这是一次新的进入，而不是同一次进入的重发。
+    pub(crate) fn entered(&mut self, handle: ClientHandle, now: Instant) -> bool {
+        let fresh = !matches!(self.controller,
+            Some((h, t)) if h == handle && now.duration_since(t) < CONTROLLER_IDLE);
         self.controller = Some((handle, now));
         self.buttons.clear();
         self.last_motion = None;
         self.pending = None;
+        fresh
     }
 
     /// `handle` 在它那边收回了控制（发来 `Leave`，例如按了释放热键）。
@@ -327,6 +331,21 @@ mod tests {
         assert!(!r.input(WIN, &motion(), t0 + ms(1200)));
         assert!(!r.acked(WIN));
         assert_eq!(r.begin_hand_back(WIN, EDGE, false, t0 + ms(1210)), Ok(()));
+    }
+
+    /// 对端收到 Ack 前重发的 Enter 不算新的进入；交回之后、空闲之后再进来才算
+    #[test]
+    fn repeated_enter_is_not_a_new_entry() {
+        let t0 = Instant::now();
+        let mut r = EdgeReturn::default();
+        assert!(r.entered(WIN, t0));
+        assert!(!r.entered(WIN, t0 + ms(5)));
+        assert!(r.entered(OTHER, t0 + ms(6)), "another peer");
+        assert!(r.entered(WIN, t0 + ms(7)));
+        r.input(WIN, &motion(), t0 + ms(8));
+        r.begin_hand_back(WIN, EDGE, false, t0 + ms(9)).unwrap();
+        assert!(r.entered(WIN, t0 + ms(40)), "re-entry after handing back");
+        assert!(r.entered(WIN, t0 + Duration::from_secs(3)), "after being idle");
     }
 
     /// 对端重新越界进来会清掉未确认的交回，不再重发

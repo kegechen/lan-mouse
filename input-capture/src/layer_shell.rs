@@ -134,6 +134,33 @@ struct Window {
     surface: WlSurface,
     layer_surface: ZwlrLayerSurfaceV1,
     pos: Position,
+    /// logical geometry of the output the barrier is on
+    output: edge_fx::Rect,
+    /// the barrier skips this much at the start of the edge (and as much at its end)
+    offset: i32,
+}
+
+/// Barrier length along an edge of `len`: both ends are kept free of triggering
+/// (half the length of the crossing animation, at most a quarter of the edge each)
+/// so the effect is never cut off by a corner. Returns (offset, length).
+fn barrier_span(len: i32) -> (i32, i32) {
+    let m = (edge_fx::trigger_margin_dip().round() as i32).clamp(0, len / 4);
+    (m, (len - 2 * m).max(1))
+}
+
+impl Window {
+    /// where the pointer is when it entered the barrier at surface-local `(sx, sy)`,
+    /// in logical compositor coordinates
+    fn global_point(&self, sx: f64, sy: f64) -> edge_fx::Point {
+        let o = &self.output;
+        let along = |v: f64| self.offset + v.floor() as i32;
+        match self.pos {
+            Position::Left => (o.x, o.y + along(sy)),
+            Position::Right => (o.x + o.w - 1, o.y + along(sy)),
+            Position::Top => (o.x + along(sx), o.y),
+            Position::Bottom => (o.x + along(sx), o.y + o.h - 1),
+        }
+    }
 }
 
 impl Window {
@@ -142,14 +169,22 @@ impl Window {
         qh: &QueueHandle<State>,
         output: &WlOutput,
         pos: Position,
-        size: (i32, i32),
+        info: &OutputInfo,
     ) -> Window {
+        let size = info.size;
         log::debug!("creating window output: {output:?}, size: {size:?}");
         let g = &state.g;
 
-        let (width, height) = match pos {
-            Position::Left | Position::Right => (1, size.1 as u32),
-            Position::Top | Position::Bottom => (size.0 as u32, 1),
+        // anchored to one edge only, so the compositor centers the shortened barrier
+        let (offset, width, height) = match pos {
+            Position::Left | Position::Right => {
+                let (off, len) = barrier_span(size.1);
+                (off, 1, len as u32)
+            }
+            Position::Top | Position::Bottom => {
+                let (off, len) = barrier_span(size.0);
+                (off, len as u32, 1)
+            }
         };
         let mut file = tempfile::tempfile().unwrap();
         draw(&mut file, (width, height));
@@ -193,6 +228,13 @@ impl Window {
             buffer,
             surface,
             layer_surface,
+            output: edge_fx::Rect {
+                x: info.position.0,
+                y: info.position.1,
+                w: size.0,
+                h: size.1,
+            },
+            offset,
         }
     }
 }
@@ -482,7 +524,7 @@ impl State {
 
         log::debug!("outputs: {outputs:?}");
         outputs.iter().for_each(|(o, i)| {
-            let window = Window::new(self, &self.qh, o, pos, i.size);
+            let window = Window::new(self, &self.qh, o, pos, i);
             let window = Arc::new(window);
             self.active_windows.push(window);
         });
@@ -691,12 +733,15 @@ impl Dispatch<WlPointer, ()> for State {
             wl_pointer::Event::Enter {
                 serial,
                 surface,
-                surface_x: _,
-                surface_y: _,
+                surface_x,
+                surface_y,
             } => {
                 // get client corresponding to the focused surface
                 {
                     if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
+                        // Wayland clients cannot query the pointer: tell the edge effect
+                        // where it left (or will come back through) this edge
+                        edge_fx::seen(window.output, window.global_point(surface_x, surface_y));
                         app.focused = Some(window.clone());
                         if !app.passive {
                             app.grab(&surface, pointer, serial, qh);
@@ -724,6 +769,8 @@ impl Dispatch<WlPointer, ()> for State {
                 if app.pointer_lock.is_some() {
                     log::warn!("compositor released mouse");
                 }
+                // it moved off the edge: the edge effect no longer knows where it is
+                edge_fx::unseen();
                 app.ungrab();
             }
             // passive barriers only report reaching the edge (`Begin`); clicks and

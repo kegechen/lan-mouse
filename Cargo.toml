@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "edge-fx",
     "input-capture",
     "input-emulation",
     "input-event",
@@ -22,6 +23,7 @@ strip = true
 lto = "fat"
 
 [dependencies]
+edge-fx = { path = "edge-fx", version = "0.1.0", default-features = false }
 input-event = { path = "input-event", version = "0.3.0" }
 input-emulation = { path = "input-emulation", version = "0.3.0", default-features = false }
 input-capture = { path = "input-capture", version = "0.3.0", default-features = false }
@@ -68,12 +70,12 @@ default = [
     "x11_emulation",
 ]
 gtk = ["dep:lan-mouse-gtk"]
-layer_shell_capture = ["input-capture/layer_shell"]
-x11_capture = ["input-capture/x11"]
+layer_shell_capture = ["input-capture/layer_shell", "edge-fx/wayland"]
+x11_capture = ["input-capture/x11", "edge-fx/x11"]
 libei_capture = ["input-event/libei", "input-capture/libei"]
 libei_emulation = ["input-event/libei", "input-emulation/libei"]
 wlroots_emulation = ["input-emulation/wlroots"]
-x11_emulation = ["input-emulation/x11"]
+x11_emulation = ["input-emulation/x11", "edge-fx/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
 uinput_emulation = ["input-emulation/uinput"]
 treeland_emulation = ["input-emulation/treeland", "uinput_emulation"]

@@ -14,13 +14,10 @@ use std::task::ready;
 use std::{pin::Pin, thread};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BeginPath, BitBlt, CloseFigure, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, EndPath, EnumDisplayDevicesW,
-    EnumDisplaySettingsW, FillRect, InvalidateRect, LineTo, MoveToEx, Polygon, SelectClipPath,
-    SelectObject, UpdateWindow, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
-    ENUM_CURRENT_SETTINGS, HBRUSH, HGDIOBJ, HPEN, PAINTSTRUCT, PS_SOLID, RGN_COPY, SRCCOPY,
+    EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, ENUM_CURRENT_SETTINGS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -30,17 +27,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, KillTimer, LoadCursorW, PostThreadMessageW, RegisterClassW,
-    SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowCursor,
-    ShowWindow, TranslateMessage, EDD_GET_DEVICE_INTERFACE_NAME, HHOOK, HMENU, HOOKPROC,
-    HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LWA_ALPHA, LWA_COLORKEY, MSG,
-    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOW_STYLE, WM_DISPLAYCHANGE,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    CallNextHookEx, CreateWindowExW, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
+    PostThreadMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowsHookExW, ShowCursor,
+    TranslateMessage, EDD_GET_DEVICE_INTERFACE_NAME, HHOOK, HMENU, HOOKPROC, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use input_event::{
@@ -273,8 +266,18 @@ fn is_outer_edge(
     !in_display_region(probe, displays)
 }
 
-/// returns the barrier (outer desktop edge) the point is touching, or None if interior
+/// returns the barrier (outer desktop edge) the point is touching, or None if interior.
+/// 只算边的中段触发区（两端各让出半个动画长度，见 [`in_trigger_span`]）。
 fn at_barrier(point: (i32, i32), displays: &[RECT]) -> Option<Position> {
+    touching_barrier(point, displays, |d| edge_fx::trigger_margin(fx_rect(d)))
+}
+
+/// [`at_barrier`]，触发区两端的让边由 `margin(display)` 给出（测试里用固定值）
+fn touching_barrier(
+    point: (i32, i32),
+    displays: &[RECT],
+    margin: impl Fn(&RECT) -> i32,
+) -> Option<Position> {
     let display = displays.iter().find(|&d| is_within_dp_region(point, d))?;
     let (x, y) = point;
     // 边缘容差：距离边界 <= BARRIER_TOL 像素都视为"贴边"。
@@ -296,19 +299,18 @@ fn at_barrier(point: (i32, i32), displays: &[RECT]) -> Option<Position> {
             Position::Top => y - display.top <= BARRIER_TOL,
             Position::Bottom => (display.bottom - 1) - y <= BARRIER_TOL,
         };
-        // 贴边还不够 —— 必须是虚拟桌面的外轮廓，接缝不算
-        touching && is_outer_edge(display, point, pos, displays)
+        // 贴边还不够 —— 必须是虚拟桌面的外轮廓，接缝不算；也不能太靠近这条边的两端
+        touching
+            && is_outer_edge(display, point, pos, displays)
+            && in_trigger_span(point, display, pos, margin(display))
     })
 }
 
-// === Win11-style sticky-edge visual indicator ===
-// 半透明小条贴在屏幕边缘，dwell 期间填充进度。
-const INDICATOR_TIMER_ID: usize = 0xD06E;
-const INDICATOR_REFRESH_MS: u32 = 16; // ~60fps
-static mut INDICATOR_HWND: HWND = HWND(std::ptr::null_mut());
+// === 跨屏液体动画（edge-fx）===
+// 光标靠近可越界的边：边缘鼓起液面迎接它；贴边 dwell 期间光标化成液滴被吸进边缘；
+// 越界后液体沿边摊开淡出；对端交回控制权时液滴从边缘冒出、跟着光标断开。
+// 渲染在 edge-fx 自己的线程里，这里只投递事件。
 
-// 当前显示的箭头方向（paint 根据 pos 画对应 V 形）
-static mut INDICATOR_POS: Position = Position::Left;
 // 隐藏 Windows 系统光标 — 配对 ShowCursor 才能恢复（计数器）
 static mut CURSOR_HIDDEN: bool = false;
 
@@ -326,53 +328,95 @@ unsafe fn restore_cursor() {
     }
 }
 
-unsafe fn show_indicator(pos: Position, cursor: (i32, i32), displays: &[RECT]) {
-    if INDICATOR_HWND.0.is_null() {
-        return;
-    }
-    let display = match displays.iter().find(|&d| is_within_dp_region(cursor, d)) {
-        Some(d) => *d,
-        None => return,
-    };
-    // V 形箭头尺寸：水平方向（left/right）40×120，垂直方向（top/bottom）120×40
-    let (x, y, w, h) = match pos {
-        Position::Left => (display.left, cursor.1 - 60, 40, 120),
-        Position::Right => (display.right - 40, cursor.1 - 60, 40, 120),
-        Position::Top => (cursor.0 - 60, display.top, 120, 40),
-        Position::Bottom => (cursor.0 - 60, display.bottom - 40, 120, 40),
-    };
-    INDICATOR_POS = pos;
-    log::info!("show_indicator: pos={pos:?} rect=({x},{y},{w}x{h})");
-    let _ = SetWindowPos(
-        INDICATOR_HWND,
-        HWND_TOPMOST,
-        x,
-        y,
-        w,
-        h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
-    let _ = SetTimer(INDICATOR_HWND, INDICATOR_TIMER_ID, INDICATOR_REFRESH_MS, None);
-    let _ = InvalidateRect(INDICATOR_HWND, None, FALSE);
-    let _ = UpdateWindow(INDICATOR_HWND);
-    // 隐藏 Windows 系统光标 — WC3 边缘滚屏的视觉感（demo 模式不影响光标，避免长期隐藏）
-    if !demo_mode() {
-        hide_cursor();
+fn fx_edge(pos: Position) -> edge_fx::Edge {
+    match pos {
+        Position::Left => edge_fx::Edge::Left,
+        Position::Right => edge_fx::Edge::Right,
+        Position::Top => edge_fx::Edge::Top,
+        Position::Bottom => edge_fx::Edge::Bottom,
     }
 }
 
-fn demo_mode() -> bool {
-    use std::sync::atomic::{AtomicI8, Ordering};
-    static CACHED: AtomicI8 = AtomicI8::new(-1);
-    let v = CACHED.load(Ordering::Relaxed);
-    if v != -1 {
-        return v == 1;
+fn fx_rect(d: &RECT) -> edge_fx::Rect {
+    edge_fx::Rect {
+        x: d.left,
+        y: d.top,
+        w: d.right - d.left,
+        h: d.bottom - d.top,
     }
-    let parsed = std::env::var("LAN_MOUSE_INDICATOR_DEMO")
-        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    CACHED.store(if parsed { 1 } else { 0 }, Ordering::Relaxed);
-    parsed
+}
+
+fn display_of(point: (i32, i32), displays: &[RECT]) -> Option<RECT> {
+    displays.iter().find(|d| is_within_dp_region(point, d)).copied()
+}
+
+/// 投递一个"发生在 `pos` 这条边、光标在 `point`"的动画事件
+fn fx_post_at(
+    make: fn(edge_fx::Edge, edge_fx::Rect, (i32, i32)) -> edge_fx::Event,
+    pos: Position,
+    point: (i32, i32),
+    displays: &[RECT],
+) {
+    if let Some(d) = display_of(point, displays) {
+        edge_fx::post(make(fx_edge(pos), fx_rect(&d), point));
+    }
+}
+
+fn fx_dwell_start(edge: edge_fx::Edge, output: edge_fx::Rect, point: (i32, i32)) -> edge_fx::Event {
+    edge_fx::Event::DwellStart { edge, output, point }
+}
+
+fn fx_crossed(edge: edge_fx::Edge, output: edge_fx::Rect, point: (i32, i32)) -> edge_fx::Event {
+    edge_fx::Event::Crossed { edge, output, point }
+}
+
+fn fx_emerge(edge: edge_fx::Edge, output: edge_fx::Rect, point: (i32, i32)) -> edge_fx::Event {
+    edge_fx::Event::Emerge {
+        edge,
+        at: Some((output, point)),
+    }
+}
+
+/// 触发区：一条边的两端各让出 `margin`（半个动画长度），只有中段能越界，
+/// 动画就不会被屏幕角裁掉。屏幕太短时至少留中间一半。
+fn in_trigger_span(point: (i32, i32), display: &RECT, pos: Position, margin: i32) -> bool {
+    let (lo, hi, v) = match pos {
+        Position::Left | Position::Right => (display.top, display.bottom, point.1),
+        Position::Top | Position::Bottom => (display.left, display.right, point.0),
+    };
+    let m = margin.clamp(0, (hi - lo) / 4);
+    v >= lo + m && v < hi - m
+}
+
+/// `point` 所在屏幕上，`pos` 这条边的触发区是否包含它
+fn trigger_ok(point: (i32, i32), pos: Position, displays: &[RECT]) -> bool {
+    display_of(point, displays).is_some_and(|d| {
+        in_trigger_span(point, &d, pos, edge_fx::trigger_margin(fx_rect(&d)))
+    })
+}
+
+/// 光标正在靠近的、有 client 的外轮廓边（液面"吸引"动画用），距离在 attract 范围内
+unsafe fn near_client_edge(point: (i32, i32), displays: &[RECT]) -> Option<(Position, RECT)> {
+    let d = display_of(point, displays)?;
+    let reach = edge_fx::attract_distance(fx_rect(&d));
+    let margin = edge_fx::trigger_margin(fx_rect(&d));
+    let (x, y) = point;
+    (*addr_of!(CLIENTS))
+        .iter()
+        .filter_map(|&pos| {
+            let dist = match pos {
+                Position::Left => x - d.left,
+                Position::Right => d.right - 1 - x,
+                Position::Top => y - d.top,
+                Position::Bottom => d.bottom - 1 - y,
+            };
+            (dist < reach
+                && in_trigger_span(point, &d, pos, margin)
+                && is_outer_edge(&d, point, pos, displays))
+            .then_some((dist, pos))
+        })
+        .min_by_key(|(dist, _)| *dist)
+        .map(|(_, pos)| (pos, d))
 }
 
 fn debug_motion() -> bool {
@@ -389,162 +433,10 @@ fn debug_motion() -> bool {
     parsed
 }
 
-unsafe fn hide_indicator() {
-    if INDICATOR_HWND.0.is_null() {
-        return;
-    }
-    // 注：cursor 不在这里恢复 — 激活路径希望保持隐藏直到 Release，
-    // 取消路径由 cancel_pending() 单独调 restore_cursor()。
-    if demo_mode() {
-        return; // demo 模式 indicator window 永久显示
-    }
-    let _ = KillTimer(INDICATOR_HWND, INDICATOR_TIMER_ID);
-    let _ = ShowWindow(INDICATOR_HWND, SW_HIDE);
-}
-
-unsafe extern "system" fn indicator_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        x if x == WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let screen_dc = BeginPaint(hwnd, &mut ps);
-            let mut rc: RECT = std::mem::zeroed();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            // double buffer：在内存 DC 完整画好再 BitBlt 到屏幕，消除闪烁
-            let hdc = CreateCompatibleDC(screen_dc);
-            let mem_bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            let old_mem_bmp = SelectObject(hdc, HGDIOBJ(mem_bmp.0));
-            // erase 内存 DC 到 colorkey magenta（V 外像素将被 layered 透明化）
-            let key_brush = CreateSolidBrush(COLORREF(0x00FF00FF));
-            let _ = FillRect(hdc, &rc, key_brush);
-            let _ = DeleteObject(HGDIOBJ(key_brush.0));
-
-            // 进度 0.0..1.0
-            let progress = if demo_mode() {
-                static DEMO_START: std::sync::OnceLock<std::time::Instant> =
-                    std::sync::OnceLock::new();
-                let start = *DEMO_START.get_or_init(std::time::Instant::now);
-                (start.elapsed().as_millis() as f64 / 1500.0) % 1.0
-            } else if let Some((_, _, started)) = PENDING_BARRIER {
-                let total = dwell_ms().max(1) as f64;
-                (started.elapsed().as_millis() as f64 / total).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            let pos = INDICATOR_POS;
-
-            // V 形箭头三个 vertex（尖端指向 pos 方向）
-            let inset = 4i32;
-            let pts = match pos {
-                Position::Left => [
-                    POINT { x: w - inset, y: inset },
-                    POINT { x: inset, y: h / 2 },
-                    POINT { x: w - inset, y: h - inset },
-                ],
-                Position::Right => [
-                    POINT { x: inset, y: inset },
-                    POINT { x: w - inset, y: h / 2 },
-                    POINT { x: inset, y: h - inset },
-                ],
-                Position::Top => [
-                    POINT { x: inset, y: h - inset },
-                    POINT { x: w / 2, y: inset },
-                    POINT { x: w - inset, y: h - inset },
-                ],
-                Position::Bottom => [
-                    POINT { x: inset, y: inset },
-                    POINT { x: w / 2, y: h - inset },
-                    POINT { x: w - inset, y: inset },
-                ],
-            };
-
-            // 颜色: 浅蓝轮廓 + 亮蓝进度（蓝色 = "前进/方向"感）
-            let bg_color = COLORREF(0x00FFAA78); // BGR = 浅蓝 RGB(120,170,255)
-            let fg_color = COLORREF(0x00FF6E28); // BGR = 亮蓝 RGB(40,110,255)
-
-            // 1) 画整 V 形浅蓝（Polygon 自动填充闭合多边形）
-            let bg_pen: HPEN = CreatePen(PS_SOLID, 2, bg_color);
-            let bg_brush: HBRUSH = CreateSolidBrush(bg_color);
-            let old_pen = SelectObject(hdc, HGDIOBJ(bg_pen.0));
-            let old_brush = SelectObject(hdc, HGDIOBJ(bg_brush.0));
-            let _ = Polygon(hdc, &pts);
-
-            // 2) 设 clip path 到 V 形
-            let _ = BeginPath(hdc);
-            let _ = MoveToEx(hdc, pts[0].x, pts[0].y, None);
-            let _ = LineTo(hdc, pts[1].x, pts[1].y);
-            let _ = LineTo(hdc, pts[2].x, pts[2].y);
-            let _ = CloseFigure(hdc);
-            let _ = EndPath(hdc);
-            let _ = SelectClipPath(hdc, RGN_COPY);
-
-            // 3) clip 内画亮蓝进度矩形（从尖端方向 fill）
-            let progress_rect = match pos {
-                Position::Left => RECT {
-                    left: 0, top: 0,
-                    right: (w as f64 * progress) as i32, bottom: h,
-                },
-                Position::Right => RECT {
-                    left: w - (w as f64 * progress) as i32, top: 0,
-                    right: w, bottom: h,
-                },
-                Position::Top => RECT {
-                    left: 0, top: 0,
-                    right: w, bottom: (h as f64 * progress) as i32,
-                },
-                Position::Bottom => RECT {
-                    left: 0, top: h - (h as f64 * progress) as i32,
-                    right: w, bottom: h,
-                },
-            };
-            let fg_brush: HBRUSH = CreateSolidBrush(fg_color);
-            let _ = FillRect(hdc, &progress_rect, fg_brush);
-
-            // 4) 清 clip — 设全 client 矩形为新 clip path
-            let _ = BeginPath(hdc);
-            let _ = MoveToEx(hdc, 0, 0, None);
-            let _ = LineTo(hdc, w, 0);
-            let _ = LineTo(hdc, w, h);
-            let _ = LineTo(hdc, 0, h);
-            let _ = CloseFigure(hdc);
-            let _ = EndPath(hdc);
-            let _ = SelectClipPath(hdc, RGN_COPY);
-
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_brush);
-            let _ = DeleteObject(HGDIOBJ(bg_pen.0));
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-            let _ = DeleteObject(HGDIOBJ(fg_brush.0));
-            // double buffer：原子地把内存 DC 拷到屏幕
-            let _ = BitBlt(screen_dc, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
-            SelectObject(hdc, old_mem_bmp);
-            let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
-            let _ = DeleteDC(hdc);
-            let _ = EndPaint(hwnd, &ps);
-            return LRESULT(0);
-        }
-        x if x == WM_TIMER => {
-            if wparam.0 == INDICATOR_TIMER_ID {
-                let _ = InvalidateRect(hwnd, None, FALSE);
-                return LRESULT(0);
-            }
-        }
-        _ => {}
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
 unsafe fn cancel_pending() {
     if PENDING_BARRIER.take().is_some() {
         let _ = KillTimer(MSG_HWND, DWELL_TIMER_ID);
-        hide_indicator();
+        edge_fx::post(edge_fx::Event::DwellCancel);
         restore_cursor(); // 取消 dwell 时恢复光标（用户拉回鼠标）
     }
 }
@@ -553,23 +445,19 @@ unsafe fn cancel_pending() {
 unsafe fn try_activate_pending() {
     let Some((pos, entry, _)) = PENDING_BARRIER.take() else { return };
     let mut cursor = POINT { x: 0, y: 0 };
-    if GetCursorPos(&mut cursor).is_err() {
-        return;
-    }
-    if at_barrier((cursor.x, cursor.y), get_display_regions()) != Some(pos) {
-        log::debug!("dwell timer fired but cursor no longer at {pos:?}");
-        return;
-    }
-    if !CLIENTS.contains(&pos) {
-        return;
-    }
-    if ACTIVE_CLIENT.is_some() {
+    let ok = GetCursorPos(&mut cursor).is_ok()
+        && at_barrier((cursor.x, cursor.y), get_display_regions()) == Some(pos)
+        && CLIENTS.contains(&pos)
+        && ACTIVE_CLIENT.is_none();
+    if !ok {
+        log::debug!("dwell timer fired but cursor no longer at {pos:?} (or client gone / already active)");
+        edge_fx::post(edge_fx::Event::DwellCancel);
         return;
     }
     ACTIVE_CLIENT.replace(pos);
     ENTRY_POINT = entry;
     MOTION_ANCHOR = anchor_for_entry(entry, get_display_regions());
-    hide_indicator();
+    fx_post_at(fx_crossed, pos, (cursor.x, cursor.y), get_display_regions());
     log::info!(
         "BEGIN (dwell timer): pos={pos:?} entry=({},{}) anchor=({},{})",
         entry.0, entry.1, MOTION_ANCHOR.0, MOTION_ANCHOR.1
@@ -751,6 +639,21 @@ fn clamp_to_display_bounds(prev_point: (i32, i32), point: (i32, i32)) -> (i32, i
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
+/// 这次移动之后光标实际所在的位置：Windows 把光标限制在桌面内，`curr`（LL hook 给的
+/// clamp 前坐标）落到所有屏幕之外时，光标停在 `prev` 所在屏幕的边上。
+fn cursor_after(prev: (i32, i32), curr: (i32, i32), displays: &[RECT]) -> (i32, i32) {
+    if in_display_region(curr, displays) {
+        return curr;
+    }
+    match displays.iter().find(|d| is_within_dp_region(prev, d)) {
+        Some(d) => (
+            curr.0.clamp(d.left, d.right - 1),
+            curr.1.clamp(d.top, d.bottom - 1),
+        ),
+        None => curr,
+    }
+}
+
 unsafe fn send_blocking(event: CaptureEvent) {
     if let Some(active) = ACTIVE_CLIENT {
         block_on(async move {
@@ -765,9 +668,15 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     let mouse_low_level: MSLLHOOKSTRUCT = *(lparam.0 as *const MSLLHOOKSTRUCT);
     static mut PREV_POS: Option<(i32, i32)> = None;
+    let displays = get_display_regions();
     let curr_pos = (mouse_low_level.pt.x, mouse_low_level.pt.y);
     let prev_pos = PREV_POS.unwrap_or(curr_pos);
-    PREV_POS.replace(curr_pos);
+    // LL hook 的 pt 是 clamp 前的坐标：顶着边继续推时它落在屏外，光标其实停在边上。
+    // "仍贴边"判定和下一帧的 prev 都得用光标真正停的位置 —— 用原始 pt 的话，边推边动
+    // 每一帧都算"离开了边"，dwell 被反复取消又重来（动画一抽一抽），只有手完全停住、
+    // 等 WM_TIMER 兜底才能越过去
+    let here = cursor_after(prev_pos, curr_pos, displays);
+    PREV_POS.replace(here);
 
     /* next event is the first actual event */
     let ret = ACTIVE_CLIENT.is_some();
@@ -777,12 +686,18 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
-    let displays = get_display_regions();
     let dwell = dwell_ms();
+
+    // 动画用的光标位置
+    let fx_pos = in_display_region(here, displays).then_some(here);
+    if let Some(p) = fx_pos {
+        let near = near_client_edge(p, displays).map(|(pos, d)| (fx_edge(pos), fx_rect(&d)));
+        edge_fx::pointer(near, p);
+    }
 
     // sticky-corners pending state: 鼠标已撞到 barrier 但 dwell 还没到
     if let Some((pending_pos, entry, started)) = PENDING_BARRIER {
-        let still_at = at_barrier(curr_pos, displays) == Some(pending_pos);
+        let still_at = at_barrier(here, displays) == Some(pending_pos);
         if !still_at {
             log::debug!("dwell cancelled (cursor left {pending_pos:?})");
             cancel_pending();
@@ -797,13 +712,15 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
                     ACTIVE_CLIENT.replace(pending_pos);
                     ENTRY_POINT = entry;
                     MOTION_ANCHOR = anchor_for_entry(entry, displays);
-                    hide_indicator();
+                    fx_post_at(fx_crossed, pending_pos, fx_pos.unwrap_or(entry), displays);
                     log::info!(
                         "BEGIN (dwell motion): pos={pending_pos:?} entry=({},{}) anchor=({},{})",
                         entry.0, entry.1, MOTION_ANCHOR.0, MOTION_ANCHOR.1
                     );
                     send_blocking(CaptureEvent::Begin);
                     warp_cursor_to(MOTION_ANCHOR);
+                } else {
+                    edge_fx::post(edge_fx::Event::DwellCancel);
                 }
                 // 激活那一帧不转发 motion（curr_pos 在边角，pt - anchor 是巨大 offset）；
                 // 下一次用户输入时 cursor 已被 warp 到 anchor，delta 才是真实 raw delta。
@@ -816,7 +733,7 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* check if mouse crossed/touches a barrier
      * dwell == 0：保持原行为 entered_barrier 严格越界检测
-     * dwell > 0：兜底 at_barrier(curr_pos) — 鼠标贴边即可触发，避免
+     * dwell > 0：兜底 at_barrier(here) — 鼠标贴边即可触发，避免
      *           LowLevelMouseProc 在某些 Win 版本拿到 post-clamp 坐标导致
      *           "越界但 entered_barrier 不 fire" 的问题
      */
@@ -828,7 +745,7 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     let pos = if dwell == 0 {
         crossed
     } else {
-        crossed.or_else(|| at_barrier(curr_pos, displays))
+        crossed.or_else(|| at_barrier(here, displays))
     };
     let Some(pos) = pos else {
         return ret;
@@ -858,11 +775,18 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     };
     let entry = clamp_to_display_bounds(safe_prev, curr_pos);
 
+    // 触发区只有边的中段：越界点离这条边的两端太近（动画会被屏幕角裁掉）就不越界。
+    // at_barrier 兜底已经过滤过，这里补上 entered_barrier 立即穿越那条路径。
+    if !trigger_ok(entry, pos, displays) {
+        return ret;
+    }
+
     if dwell == 0 {
         // 原行为：立即激活
         ACTIVE_CLIENT.replace(pos);
         ENTRY_POINT = entry;
         MOTION_ANCHOR = anchor_for_entry(entry, displays);
+        fx_post_at(fx_crossed, pos, entry, displays);
         log::info!(
             "BEGIN (immediate): pos={pos:?} prev={prev_pos:?} curr={curr_pos:?} entry=({},{}) anchor=({},{})",
             entry.0, entry.1, MOTION_ANCHOR.0, MOTION_ANCHOR.1
@@ -872,10 +796,14 @@ unsafe fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
-    // dwell > 0: 设置 pending + 启动 SetTimer (兜底鼠标静止场景) + 显示 indicator
+    // dwell > 0: 设置 pending + 启动 SetTimer (兜底鼠标静止场景) + 液滴开始被吸进边缘
     PENDING_BARRIER = Some((pos, entry, std::time::Instant::now()));
     let _ = SetTimer(MSG_HWND, DWELL_TIMER_ID, dwell as u32, None);
-    show_indicator(pos, curr_pos, displays);
+    fx_post_at(fx_dwell_start, pos, entry, displays);
+    // 光标"化成液滴被吸走"：dwell 期间隐藏系统光标（取消时 cancel_pending 恢复，激活后保持到 Release）
+    if edge_fx::enabled() {
+        hide_cursor();
+    }
     log::debug!("dwell pending @ {pos:?} for {dwell}ms");
     false
 }
@@ -1179,77 +1107,8 @@ fn message_thread(ready_tx: mpsc::Sender<()>) {
         .expect("CreateWindowExW");
         MSG_HWND = hwnd;
 
-        /* register & create the indicator window
-         * demo 模式：纯 popup + class hbrBackground 红色，肉眼必能看到（layered window paint 有时不渲染）
-         * 正常模式：LAYERED + TRANSPARENT 半透明 + 不点击穿透 */
-        let demo = demo_mode();
-        // class 背景 brush:
-        //   - demo: 纯红（不透明，便于截图调试）
-        //   - 正常: magenta（与 LWA_COLORKEY 配合 V 外完全透明）
-        let class_brush: HBRUSH = if demo {
-            HBRUSH(CreateSolidBrush(COLORREF(0x000000FF)).0)
-        } else {
-            HBRUSH(CreateSolidBrush(COLORREF(0x00FF00FF)).0)
-        };
-        let arrow_cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
-        let indicator_class: WNDCLASSW = WNDCLASSW {
-            lpfnWndProc: Some(indicator_proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("lan-mouse-indicator-class"),
-            hbrBackground: class_brush,
-            hCursor: arrow_cursor,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&indicator_class);
-        let ex_style = if demo {
-            // demo 模式：保留 TRANSPARENT（鼠标点击穿透 + 避免 hCursor 未设导致的 busy 转圈）
-            WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        } else {
-            WS_EX_LAYERED
-                | WS_EX_TRANSPARENT
-                | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE
-                | WS_EX_TOOLWINDOW
-        };
-        let indicator_hwnd = CreateWindowExW(
-            ex_style,
-            w!("lan-mouse-indicator-class"),
-            w!("lan-mouse-indicator"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            HWND::default(),
-            HMENU::default(),
-            instance,
-            None,
-        )
-        .expect("CreateWindowExW indicator");
-        if !demo {
-            // colorkey magenta + alpha 200: V 外像素完全透明，V 内 ~78% 不透明
-            let _ = SetLayeredWindowAttributes(
-                indicator_hwnd,
-                COLORREF(0x00FF00FF),
-                200,
-                LWA_COLORKEY | LWA_ALPHA,
-            );
-        }
-        INDICATOR_HWND = indicator_hwnd;
-
-        // demo 模式：在 virtual desktop 最左侧屏的中央显示 indicator
-        if demo_mode() {
-            let displays = get_display_regions();
-            if let Some(d) = displays.iter().min_by_key(|d| d.left) {
-                let cy = (d.top + d.bottom) / 2;
-                let cx_logical = d.left; // 鼠标进入位置取 leftmost display 的左边
-                show_indicator(Position::Left, (cx_logical, cy), displays);
-                log::info!(
-                    "indicator demo mode: leftmost display rect=({},{},{},{}) center=({},{})",
-                    d.left, d.top, d.right, d.bottom, (d.left + d.right) / 2, cy
-                );
-            }
-        }
+        /* edge animation overlay (its own thread); LAN_MOUSE_INDICATOR_DEMO=1 plays a demo loop */
+        edge_fx::init();
 
         /* run message loop */
         loop {
@@ -1274,6 +1133,8 @@ fn message_thread(ready_tx: mpsc::Sender<()>) {
                                 let back = edge_return_point(ENTRY_POINT, p, get_display_regions());
                                 log::info!("cursor back to edge at ({},{})", back.0, back.1);
                                 warp_cursor_to(back);
+                                // 液滴从这条边冒出来、跟着光标断开
+                                fx_post_at(fx_emerge, p, back, get_display_regions());
                             }
                         }
                         restore_cursor(); // 释放回 Windows 时恢复光标
@@ -1362,6 +1223,11 @@ mod tests {
         RECT { left, top, right, bottom }
     }
 
+    /// 不裁触发区两端的 at_barrier（与显示器 DPI 无关，便于断言）
+    fn bar(point: (i32, i32), displays: &[RECT]) -> Option<Position> {
+        touching_barrier(point, displays, |_| 0)
+    }
+
     /// 单屏 1920x1080
     fn single() -> Vec<RECT> {
         vec![rect(0, 0, 1920, 1080)]
@@ -1380,11 +1246,38 @@ mod tests {
     #[test]
     fn single_display_edges_are_barriers() {
         let d = single();
-        assert_eq!(at_barrier((0, 500), &d), Some(Position::Left));
-        assert_eq!(at_barrier((1919, 500), &d), Some(Position::Right));
-        assert_eq!(at_barrier((960, 0), &d), Some(Position::Top));
-        assert_eq!(at_barrier((960, 1079), &d), Some(Position::Bottom));
-        assert_eq!(at_barrier((960, 540), &d), None);
+        assert_eq!(bar((0, 500), &d), Some(Position::Left));
+        assert_eq!(bar((1919, 500), &d), Some(Position::Right));
+        assert_eq!(bar((960, 0), &d), Some(Position::Top));
+        assert_eq!(bar((960, 1079), &d), Some(Position::Bottom));
+        assert_eq!(bar((960, 540), &d), None);
+    }
+
+    /// 回归用例：顶着右边缘边推边上下动（LL hook 的 pt 每帧都在屏外），
+    /// 光标一直停在边上，dwell 不该被当成"离开了边"而取消
+    #[test]
+    fn pushing_against_the_edge_keeps_touching_it() {
+        let d = single();
+        let mut prev = (1915, 500);
+        for (dx, dy) in [(6, 2), (4, -3), (5, 1), (3, 4)] {
+            let curr = (prev.0 + dx, prev.1 + dy);
+            let here = cursor_after(prev, curr, &d);
+            assert_eq!(here.0, 1919, "stays on the edge: {curr:?} -> {here:?}");
+            assert_eq!(bar(here, &d), Some(Position::Right));
+            prev = here;
+        }
+        // 下一次推还能判出越界（prev 在屏内），不会因为 prev 也在屏外而漏掉
+        assert_eq!(entered_barrier(prev, (prev.0 + 3, prev.1), &d), Some(Position::Right));
+    }
+
+    #[test]
+    fn cursor_after_follows_moves_inside_and_across_seams() {
+        let d = side_by_side();
+        assert_eq!(cursor_after((100, 100), (130, 90), &d), (130, 90));
+        // 走过接缝到另一块屏：照常
+        assert_eq!(cursor_after((1919, 500), (1925, 500), &d), (1925, 500));
+        // 桌面外的角落：两个方向都夹住
+        assert_eq!(cursor_after((3839, 1079), (3845, 1090), &d), (3839, 1079));
     }
 
     /// 回归用例：扩展屏的内侧边缘（两屏接缝）不该再触发
@@ -1392,24 +1285,24 @@ mod tests {
     fn seam_between_displays_is_not_a_barrier() {
         let d = side_by_side();
         // 屏2 的左边缘 == 接缝
-        assert_eq!(at_barrier((1920, 500), &d), None);
-        assert_eq!(at_barrier((1921, 500), &d), None);
+        assert_eq!(bar((1920, 500), &d), None);
+        assert_eq!(bar((1921, 500), &d), None);
         // 屏1 的右边缘 == 同一条接缝
-        assert_eq!(at_barrier((1919, 500), &d), None);
-        assert_eq!(at_barrier((1918, 500), &d), None);
+        assert_eq!(bar((1919, 500), &d), None);
+        assert_eq!(bar((1918, 500), &d), None);
     }
 
     #[test]
     fn outer_edges_of_multi_display_desktop_are_barriers() {
         let d = side_by_side();
         // 整个桌面的最左 / 最右
-        assert_eq!(at_barrier((0, 500), &d), Some(Position::Left));
-        assert_eq!(at_barrier((3839, 500), &d), Some(Position::Right));
+        assert_eq!(bar((0, 500), &d), Some(Position::Left));
+        assert_eq!(bar((3839, 500), &d), Some(Position::Right));
         // 最上 / 最下横跨两块屏
-        assert_eq!(at_barrier((500, 0), &d), Some(Position::Top));
-        assert_eq!(at_barrier((2500, 0), &d), Some(Position::Top));
-        assert_eq!(at_barrier((500, 1079), &d), Some(Position::Bottom));
-        assert_eq!(at_barrier((2500, 1079), &d), Some(Position::Bottom));
+        assert_eq!(bar((500, 0), &d), Some(Position::Top));
+        assert_eq!(bar((2500, 0), &d), Some(Position::Top));
+        assert_eq!(bar((500, 1079), &d), Some(Position::Bottom));
+        assert_eq!(bar((2500, 1079), &d), Some(Position::Bottom));
     }
 
     /// 接缝方向被排除后，角落仍应命中另一个方向
@@ -1417,9 +1310,9 @@ mod tests {
     fn corner_falls_through_to_the_outer_direction() {
         let d = side_by_side();
         // 屏2 左上角：Left 是接缝 → 应命中 Top
-        assert_eq!(at_barrier((1920, 0), &d), Some(Position::Top));
+        assert_eq!(bar((1920, 0), &d), Some(Position::Top));
         // 屏1 左上角：Left 是外轮廓 → Left 优先
-        assert_eq!(at_barrier((0, 0), &d), Some(Position::Left));
+        assert_eq!(bar((0, 0), &d), Some(Position::Left));
     }
 
     /// 错位摆放时，没有邻居遮挡的那一段边缘仍是外轮廓
@@ -1427,11 +1320,11 @@ mod tests {
     fn staggered_displays_use_per_point_probing() {
         let d = staggered();
         // 屏1 右边缘 y=100：屏2 从 y=500 才开始 → 这里外侧没有屏幕
-        assert_eq!(at_barrier((1919, 100), &d), Some(Position::Right));
+        assert_eq!(bar((1919, 100), &d), Some(Position::Right));
         // 屏1 右边缘 y=800：屏2 覆盖到了 → 接缝
-        assert_eq!(at_barrier((1919, 800), &d), None);
+        assert_eq!(bar((1919, 800), &d), None);
         // 屏2 顶边 x=2500：上方没有屏幕（屏1 只占 x<1920）
-        assert_eq!(at_barrier((2500, 500), &d), Some(Position::Top));
+        assert_eq!(bar((2500, 500), &d), Some(Position::Top));
     }
 
     /// 交回控制权的落点：在入口点基础上往屏内缩，且不再算"贴边"
@@ -1440,10 +1333,39 @@ mod tests {
         let d = side_by_side();
         let back = edge_return_point((3839, 500), Position::Right, &d);
         assert_eq!(back, (3831, 500));
-        assert_eq!(at_barrier(back, &d), None);
+        assert_eq!(bar(back, &d), None);
         assert_eq!(edge_return_point((0, 300), Position::Left, &d), (8, 300));
         assert_eq!(edge_return_point((2500, 0), Position::Top, &d), (2500, 8));
         assert_eq!(edge_return_point((500, 1079), Position::Bottom, &d), (500, 1071));
+    }
+
+    /// 触发区：边的两端各让出 margin，角落不再触发；中段照常
+    #[test]
+    fn trigger_span_trims_both_ends_of_an_edge() {
+        let d = single();
+        let m = |_: &RECT| 150;
+        assert_eq!(touching_barrier((0, 540), &d, m), Some(Position::Left));
+        assert_eq!(touching_barrier((0, 150), &d, m), Some(Position::Left));
+        assert_eq!(touching_barrier((0, 149), &d, m), None);
+        assert_eq!(touching_barrier((0, 929), &d, m), Some(Position::Left));
+        assert_eq!(touching_barrier((0, 930), &d, m), None);
+        assert_eq!(touching_barrier((1919, 1079), &d, m), None, "corner");
+        assert_eq!(touching_barrier((0, 0), &d, m), None, "corner");
+        assert_eq!(touching_barrier((149, 0), &d, m), None);
+        assert_eq!(touching_barrier((150, 0), &d, m), Some(Position::Top));
+        assert_eq!(touching_barrier((1769, 1079), &d, m), Some(Position::Bottom));
+        assert_eq!(touching_barrier((1770, 1079), &d, m), None);
+    }
+
+    /// 屏幕太短时让边封顶为边长的 1/4，中间一半总能触发
+    #[test]
+    fn trigger_span_keeps_the_middle_half_of_short_edges() {
+        let d = vec![rect(0, 0, 1920, 400)];
+        let m = |_: &RECT| 1000;
+        assert_eq!(touching_barrier((0, 100), &d, m), Some(Position::Left));
+        assert_eq!(touching_barrier((0, 299), &d, m), Some(Position::Left));
+        assert_eq!(touching_barrier((0, 99), &d, m), None);
+        assert_eq!(touching_barrier((0, 300), &d, m), None);
     }
 
     #[test]
