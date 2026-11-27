@@ -1,7 +1,11 @@
 use futures::StreamExt;
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender};
-use std::{collections::HashSet, net::SocketAddr, time::Instant};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use tokio::{process::Command, task::JoinHandle};
 
@@ -33,37 +37,72 @@ pub(crate) fn new(
     tokio::task::spawn_local(capture_task(server, backend, udp_send, capture_rx))
 }
 
+/// First retry after a running capture lost its compositor connection.
+const RECONNECT_MIN: Duration = Duration::from_secs(1);
+/// Retries while the compositor is not back yet back off up to this.
+const RECONNECT_MAX: Duration = Duration::from_secs(10);
+
 async fn capture_task(
     server: Server,
     backend: Option<input_capture::Backend>,
     sender_tx: Sender<(ProtoEvent, SocketAddr)>,
     mut notify_rx: Receiver<CaptureRequest>,
 ) {
+    // Some(delay) while reconnecting on our own
+    let mut reconnect: Option<Duration> = None;
     loop {
-        if let Err(e) = do_capture(backend, &server, &sender_tx, &mut notify_rx).await {
-            log::warn!("input capture exited: {e}");
-        }
+        let mut established = false;
+        let result =
+            do_capture(backend, &server, &sender_tx, &mut notify_rx, &mut established).await;
         server.set_capture_status(Status::Disabled);
         if server.is_cancelled() {
             break;
         }
 
+        reconnect = match (&result, reconnect) {
+            // the connection of a running capture broke (e.g. the compositor restarted):
+            // nobody would re-enable it by hand, edge barriers would just be gone
+            (Err(InputCaptureError::Capture(CaptureError::Io(e))), _) if established => {
+                log::warn!(
+                    "input capture lost its connection ({e}), reconnecting in {RECONNECT_MIN:?}"
+                );
+                Some(RECONNECT_MIN)
+            }
+            // compositor not accepting connections yet
+            (Err(e @ InputCaptureError::Create(_)), Some(delay)) => {
+                let delay = (delay * 2).min(RECONNECT_MAX);
+                log::debug!("input capture reconnect failed ({e}), next try in {delay:?}");
+                Some(delay)
+            }
+            (Err(e), _) => {
+                log::warn!("input capture exited: {e}");
+                None
+            }
+            (Ok(()), _) => None,
+        };
+
         // allow cancellation
+        let retry = tokio::time::sleep(reconnect.unwrap_or_default());
+        tokio::pin!(retry);
         loop {
             tokio::select! {
                 _ = notify_rx.recv() => continue, /* need to ignore requests here! */
                 _ = server.capture_enabled() => break,
+                _ = &mut retry, if reconnect.is_some() => break,
                 _ = server.cancelled() => return,
             }
         }
     }
 }
 
+/// `established` is set once the capture backend is up, so the caller can tell a
+/// broken connection from a backend that could not be created at all.
 async fn do_capture(
     backend: Option<input_capture::Backend>,
     server: &Server,
     sender_tx: &Sender<(ProtoEvent, SocketAddr)>,
     notify_rx: &mut Receiver<CaptureRequest>,
+    established: &mut bool,
 ) -> Result<(), InputCaptureError> {
     /* allow cancelling capture request */
     let mut capture = tokio::select! {
@@ -71,6 +110,8 @@ async fn do_capture(
         _ = server.cancelled() => return Ok(()),
     };
 
+    *established = true;
+    log::info!("input capture up");
     server.set_capture_status(Status::Enabled);
 
     let edge_return = server.config.edge_return_only;
