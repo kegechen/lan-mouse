@@ -26,7 +26,7 @@ mod x11;
 #[cfg(all(unix, not(target_os = "macos"), any(feature = "wayland", feature = "x11")))]
 mod unix;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,27 @@ pub fn unseen() {
     }
 }
 
+/// Where [`seen`] last saw the pointer, if it is still there: lets a caller that
+/// has no pointer position of its own (Wayland) post [`Event::DwellStart`] and
+/// [`Event::Crossed`] for it.
+pub fn seen_at() -> Option<(Rect, Point)> {
+    let sh = shared()?;
+    if sh.dead.load(Ordering::Relaxed) {
+        return None;
+    }
+    let inbox = sh.inbox.lock().unwrap();
+    inbox.seen
+}
+
+/// Dwell time set by the host (config) instead of `LAN_MOUSE_DWELL_MS`; `0` = unset.
+static DWELL_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the dwell time the absorb animation runs for (it should match the time the
+/// host really makes the pointer wait). Takes effect if called before the first event.
+pub fn set_dwell_ms(ms: u32) {
+    DWELL_OVERRIDE.store(ms, Ordering::Relaxed);
+}
+
 /// Starts the effect thread (and the demo, if enabled) right away instead of with
 /// the first event, so the overlay is ready when it is needed.
 pub fn init() {
@@ -177,6 +198,9 @@ trait Backend {
     fn device_point(&mut self, point: Point) -> Point {
         point
     }
+    /// called before every round of work: a backend that lost its connection to the
+    /// display server (a compositor restart) tries to get it back here
+    fn revive(&mut self) {}
     /// where the pointer is, if the platform can tell
     fn locate_pointer(&mut self) -> Option<(Rect, Point)>;
     /// output the demo plays on
@@ -290,11 +314,14 @@ fn demo_mode() -> bool {
 }
 
 fn params() -> Params {
-    let dwell = std::env::var("LAN_MOUSE_DWELL_MS")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
-        .filter(|&d| d > 0.0)
-        .unwrap_or(300.0);
+    let dwell = match DWELL_OVERRIDE.load(Ordering::Relaxed) {
+        0 => std::env::var("LAN_MOUSE_DWELL_MS")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&d| d > 0.0)
+            .unwrap_or(300.0),
+        ms => ms as f32,
+    };
     Params {
         dwell,
         ..Default::default()
@@ -355,6 +382,7 @@ fn drive(sh: &'static Shared, mut be: Box<dyn Backend>) {
     let mut renderer = Renderer::default();
     let mut frame = Frame::default();
     loop {
+        be.revive();
         let (events, cursor, near) = {
             let mut ib = sh.inbox.lock().unwrap();
             ib.dirty = false;

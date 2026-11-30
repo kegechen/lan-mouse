@@ -1067,6 +1067,8 @@ port = $($script:ResolvedPort)
 authentication_key = "$($script:ResolvedAuthKey)"
 # 光标推到朝 Windows 的屏幕边缘即交回 Windows（UOS 不抓取本机输入）
 edge_return_only = true
+# 交回前光标要在边缘停多久（毫秒），与 Windows 越界前的 dwell 对称；0 = 碰边即交回
+edge_return_dwell_ms = $($script:ResolvedDwellMs)
 
 [$opp]
 hostname = "win-host"

@@ -105,6 +105,11 @@ impl Server {
         let notifies = Rc::new(Notifies::default());
         let release_bind = config.release_bind.clone();
 
+        // the absorb animation runs for as long as the pointer is made to wait
+        if config.edge_return_only && !config.edge_return_dwell.is_zero() {
+            edge_fx::set_dwell_ms(config.edge_return_dwell.as_millis().min(u32::MAX as u128) as u32);
+        }
+
         let config = Rc::new(config);
 
         Self {

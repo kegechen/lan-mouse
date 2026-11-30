@@ -41,6 +41,10 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// The pointer moved off the barrier it reached with [`CaptureEvent::Begin`].
+    /// Only passive capture (see [`InputCapture::set_passive`]) reports this: a
+    /// grabbing backend keeps the pointer until it is released.
+    End,
 }
 
 impl Display for CaptureEvent {
@@ -48,6 +52,7 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::End => write!(f, "pointer left the barrier"),
         }
     }
 }

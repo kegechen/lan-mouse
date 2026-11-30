@@ -758,7 +758,14 @@ impl Dispatch<WlPointer, ()> for State {
                     .unwrap();
                 app.pending_events.push_back((pos, CaptureEvent::Begin));
             }
-            wl_pointer::Event::Leave { .. } => {
+            wl_pointer::Event::Leave { surface, .. } => {
+                // passive: nothing is grabbed, the pointer just moved off the barrier —
+                // whoever waits for it to stay there (dwell) needs to know
+                if app.passive {
+                    if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
+                        app.pending_events.push_back((window.pos, CaptureEvent::End));
+                    }
+                }
                 /* There are rare cases, where when a window is opened in
                  * just the wrong moment, the pointer is released, while
                  * still grabbed.

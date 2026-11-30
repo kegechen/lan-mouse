@@ -4,6 +4,7 @@ use std::env::{self, VarError};
 use std::fmt::Display;
 use std::fs;
 use std::net::IpAddr;
+use std::time::Duration;
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
@@ -31,6 +32,9 @@ pub struct ConfigToml {
     /// currently driving this one (its pointer reached our edge facing it);
     /// never capture and forward local input. See [`Config::edge_return_only`].
     pub edge_return_only: Option<bool>,
+    /// With `edge_return_only`: milliseconds the pointer has to stay on the edge
+    /// before control is handed back. See [`Config::edge_return_dwell`].
+    pub edge_return_dwell_ms: Option<u64>,
     pub left: Option<TomlClient>,
     pub right: Option<TomlClient>,
     pub top: Option<TomlClient>,
@@ -264,6 +268,11 @@ pub struct Config {
     /// capture (control goes back to it). Meant for a device that is only ever
     /// controlled remotely, e.g. a Linux box driven from a Windows hub.
     pub edge_return_only: bool,
+    /// With [`Self::edge_return_only`]: how long the pointer has to stay on the
+    /// edge before control is handed back, like the stay Windows asks for before
+    /// the pointer crosses (`LAN_MOUSE_DWELL_MS`). Zero = hand back at once.
+    /// From `edge_return_dwell_ms` in the config file, else `LAN_MOUSE_DWELL_MS`.
+    pub edge_return_dwell: Duration,
 }
 
 pub struct ConfigClient {
@@ -357,6 +366,14 @@ impl Config {
             .and_then(|c| c.edge_return_only)
             .unwrap_or(false);
 
+        let edge_return_dwell = Duration::from_millis(
+            config_toml
+                .as_ref()
+                .and_then(|c| c.edge_return_dwell_ms)
+                .or_else(|| env::var("LAN_MOUSE_DWELL_MS").ok()?.trim().parse().ok())
+                .unwrap_or(0),
+        );
+
         let mut clients: Vec<(TomlClient, Position)> = vec![];
 
         if let Some(config_toml) = config_toml {
@@ -390,6 +407,7 @@ impl Config {
             test_emulation,
             authentication_key,
             edge_return_only,
+            edge_return_dwell,
         })
     }
 

@@ -17,7 +17,10 @@ use input_capture::{
 use crate::server::State;
 use lan_mouse_ipc::{ClientHandle, Status};
 
-use super::{edge_return::Refusal, Server};
+use super::{
+    edge_return::{DwellEnd, DwellStart, FxAt, Refusal},
+    Server,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CaptureRequest {
@@ -122,6 +125,16 @@ async fn do_capture(
     } else if edge_return {
         log::warn!("edge_return_only: this capture backend always grabs, releasing it right after every edge hit");
     }
+    let dwell = server.config.edge_return_dwell;
+    if passive && !dwell.is_zero() {
+        log::info!("edge_return_only: the pointer has to stay {dwell:?} on the edge before control is handed back");
+    } else if edge_return && !dwell.is_zero() {
+        log::warn!("edge_return_only: the dwell time needs passive edge barriers, handing back at once");
+    }
+    // a dwell cut short by a capture restart must not complete on its own later
+    if server.edge_return.borrow_mut().cancel_dwell() {
+        edge_fx::post(edge_fx::Event::DwellCancel);
+    }
 
     // Tracks which capture handles currently have an edge barrier, so that
     // Create/Destroy requests are idempotent (InputCapture::create panics on a
@@ -145,6 +158,8 @@ async fn do_capture(
     }
 
     loop {
+        // when the pointer has been on the edge long enough (or has been off it too long)
+        let dwell_wake = server.edge_return.borrow().dwell_wake();
         tokio::select! {
             event = capture.next() => match event {
                 Some(event) => {
@@ -185,11 +200,24 @@ async fn do_capture(
                     None => break,
                 }
             }
+            _ = sleep_until(dwell_wake) => {
+                if !settle_dwell(server, sender_tx) {
+                    break;
+                }
+            }
             _ = server.cancelled() => break,
         }
     }
     capture.terminate().await?;
     Ok(())
+}
+
+/// sleeps until `at`; never returns for `None`
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn handle_capture_event(
@@ -200,6 +228,11 @@ async fn handle_capture_event(
 ) -> Result<bool, CaptureError> {
     let (handle, event) = event;
     log::trace!("({handle}) {event:?}");
+
+    // only passive capture reports the pointer leaving a barrier
+    if event == CaptureEvent::End {
+        return Ok(true);
+    }
 
     // capture started
     if event == CaptureEvent::Begin {
@@ -267,6 +300,8 @@ async fn handle_capture_event(
             State::Sending => match event {
                 CaptureEvent::Begin => ProtoEvent::Enter(0),
                 CaptureEvent::Input(e) => ProtoEvent::Input(e),
+                // returned early above
+                CaptureEvent::End => return Ok(true),
             },
             /* send additional enter events until acknowleged */
             State::AwaitAck => ProtoEvent::Enter(0),
@@ -289,6 +324,9 @@ async fn handle_capture_event(
 /// [`crate::config::Config::edge_return_only`]: nothing is captured or forwarded;
 /// the pointer of the peer driving this device reaching the barrier facing that
 /// peer sends it `Enter`, so it releases its capture and takes control back.
+/// With a dwell time ([`crate::config::Config::edge_return_dwell`]) the pointer has
+/// to stay on the barrier that long first, like the pointer has to on the peer's
+/// screen edge before it crosses to us.
 /// Returns `false` if the capture loop must exit.
 async fn handle_edge_return_event(
     server: &Server,
@@ -297,8 +335,21 @@ async fn handle_edge_return_event(
     sender_tx: &Sender<(ProtoEvent, SocketAddr)>,
     (handle, event): (CaptureHandle, CaptureEvent),
 ) -> Result<bool, CaptureError> {
-    if event != CaptureEvent::Begin {
-        return Ok(true);
+    // a dwell that is over but whose timer has not been polled yet (it and this event
+    // can become ready together, in either order)
+    if !settle_dwell(server, sender_tx) {
+        return Ok(false);
+    }
+    match event {
+        CaptureEvent::Begin => {}
+        CaptureEvent::End => {
+            server
+                .edge_return
+                .borrow_mut()
+                .pointer_left(handle, Instant::now());
+            return Ok(true);
+        }
+        CaptureEvent::Input(_) => return Ok(true),
     }
     if !passive {
         // the backend grabbed pointer and keyboard; give them back right away
@@ -313,35 +364,134 @@ async fn handle_edge_return_event(
     else {
         return Ok(true);
     };
-    let decision =
-        server
+    let now = Instant::now();
+    let dwell = server.config.edge_return_dwell;
+
+    // without barrier "left" events there is no telling whether the pointer stays
+    if dwell.is_zero() || !passive {
+        let decision = server
             .edge_return
             .borrow_mut()
-            .begin_hand_back(handle, edge, keys_held, Instant::now());
-    match decision {
-        // the local mouse touched the edge: nothing to hand back
-        Err(Refusal::NotControlling) => {
-            log::debug!("({handle}) {edge} edge reached, not handing back: {}", Refusal::NotControlling)
-        }
-        Err(e) => log::info!("({handle}) {edge} edge reached, not handing back: {e}"),
-        Ok(()) => {
-            let Some(addr) = addr else {
-                log::warn!("({handle}) {edge} edge reached but the peer has no address");
-                return Ok(true);
-            };
-            log::info!("({handle}) pointer reached the {edge} edge → Enter: handing control back to {addr}");
-            if sender_tx.send((ProtoEvent::Enter(0), addr)).is_err() {
-                log::warn!("sender channel closed → exiting capture loop");
-                return Ok(false);
+            .begin_hand_back(handle, edge, keys_held, now);
+        match decision {
+            Err(e) => log_refusal(handle, edge, e),
+            Ok(()) => {
+                let Some(addr) = addr else {
+                    log::warn!("({handle}) {edge} edge reached but the peer has no address");
+                    return Ok(true);
+                };
+                return Ok(hand_back(sender_tx, handle, edge, addr, None));
             }
-            // 光标从这条边离开本机：液体沿边摊开（位置由 capture 后端经 edge_fx::seen 报告）
-            edge_fx::post(edge_fx::Event::Spread {
-                edge: super::fx_edge(edge),
-                at: None,
-            });
+        }
+        return Ok(true);
+    }
+
+    let fx = edge_fx::seen_at();
+    let started = server
+        .edge_return
+        .borrow_mut()
+        .begin_dwell(handle, edge, keys_held, now, dwell, fx);
+    match started {
+        Err(e) => log_refusal(handle, edge, e),
+        Ok(DwellStart::Started) => {
+            log::info!("({handle}) pointer reached the {edge} edge → handing control back in {dwell:?} if it stays");
+            if let Some((output, point)) = fx {
+                edge_fx::post(edge_fx::Event::DwellStart {
+                    edge: super::fx_edge(edge),
+                    output,
+                    point,
+                });
+            }
+        }
+        Ok(DwellStart::Resumed) => {
+            log::debug!("({handle}) pointer is back on the {edge} edge, the dwell goes on")
         }
     }
     Ok(true)
+}
+
+fn log_refusal(handle: CaptureHandle, edge: lan_mouse_ipc::Position, why: Refusal) {
+    match why {
+        // the local mouse touched the edge: nothing to hand back
+        Refusal::NotControlling => {
+            log::debug!("({handle}) {edge} edge reached, not handing back: {why}")
+        }
+        _ => log::info!("({handle}) {edge} edge reached, not handing back: {why}"),
+    }
+}
+
+/// Settles the dwell if its time has come: hands control back if the pointer stayed
+/// on the edge, otherwise drops it. Returns `false` if the capture loop must exit.
+fn settle_dwell(server: &Server, sender_tx: &Sender<(ProtoEvent, SocketAddr)>) -> bool {
+    let end = server.edge_return.borrow_mut().dwell_due(
+        |handle| {
+            server
+                .client_manager
+                .borrow()
+                .get(handle)
+                .is_some_and(|(_, s)| s.has_pressed_keys)
+        },
+        Instant::now(),
+    );
+    let Some(DwellEnd {
+        handle,
+        edge,
+        fx,
+        result,
+    }) = end
+    else {
+        return true;
+    };
+    match result {
+        Ok(()) => {
+            let addr = server
+                .client_manager
+                .borrow()
+                .get(handle)
+                .and_then(|(_, s)| s.active_addr);
+            let Some(addr) = addr else {
+                log::warn!("({handle}) dwell over on the {edge} edge but the peer has no address");
+                return true;
+            };
+            hand_back(sender_tx, handle, edge, addr, fx)
+        }
+        Err(why) => {
+            log_refusal(handle, edge, why);
+            if fx.is_some() {
+                edge_fx::post(edge_fx::Event::DwellCancel);
+            }
+            true
+        }
+    }
+}
+
+/// Tells `addr` to take control back (it is already booked as pending in
+/// [`super::edge_return::EdgeReturn`]) and plays the crossing effect. `fx` is where the
+/// dwell animation ran, if there was one. Returns `false` if the capture loop must exit.
+fn hand_back(
+    sender_tx: &Sender<(ProtoEvent, SocketAddr)>,
+    handle: CaptureHandle,
+    edge: lan_mouse_ipc::Position,
+    addr: SocketAddr,
+    fx: FxAt,
+) -> bool {
+    log::info!("({handle}) pointer reached the {edge} edge → Enter: handing control back to {addr}");
+    if sender_tx.send((ProtoEvent::Enter(0), addr)).is_err() {
+        log::warn!("sender channel closed → exiting capture loop");
+        return false;
+    }
+    // 光标从这条边离开本机：液体沿边摊开。没播过 dwell 动画就直接摊开
+    // （位置由 capture 后端经 edge_fx::seen 报告）
+    let edge = super::fx_edge(edge);
+    edge_fx::post(match fx {
+        Some((output, point)) => edge_fx::Event::Crossed {
+            edge,
+            output,
+            point,
+        },
+        None => edge_fx::Event::Spread { edge, at: None },
+    });
+    true
 }
 
 fn spawn_hook_command(server: &Server, handle: ClientHandle) {

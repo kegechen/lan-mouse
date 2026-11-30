@@ -172,6 +172,19 @@ impl Drop for Overlay {
     }
 }
 
+/// wait before the first reconnect attempt after a failed one
+const RECONNECT_MIN: Duration = Duration::from_millis(500);
+/// the wait doubles with every failed attempt up to this
+const RECONNECT_MAX: Duration = Duration::from_secs(8);
+
+/// a connection to the compositor with the globals this backend needs
+struct Link {
+    conn: Connection,
+    queue: EventQueue<State>,
+    qh: QueueHandle<State>,
+    state: State,
+}
+
 pub(crate) struct Wayland {
     _conn: Connection,
     queue: EventQueue<State>,
@@ -180,6 +193,9 @@ pub(crate) struct Wayland {
     overlay: Option<Overlay>,
     pipe: Pipe,
     broken: bool,
+    /// while broken: when the next reconnect may be tried, and how long the wait
+    /// was that led to it (`None` before the first attempt)
+    retry: Option<(Instant, Duration)>,
     last_frame: Instant,
 }
 
@@ -196,47 +212,63 @@ fn err(e: impl std::fmt::Display) -> Error {
     Error(e.to_string())
 }
 
+/// connects to the compositor and reads the outputs
+fn connect() -> Result<Link, Error> {
+    let conn = Connection::connect_to_env().map_err(err)?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(err)?;
+    let qh = queue.handle();
+    let compositor: WlCompositor = globals.bind(&qh, 4..=6, ()).map_err(err)?;
+    let shm: WlShm = globals.bind(&qh, 1..=1, ()).map_err(err)?;
+    let layer_shell: ZwlrLayerShellV1 = globals
+        .bind(&qh, 1..=4, ())
+        .map_err(|e| Error(format!("wlr-layer-shell: {e}")))?;
+    let xdg_manager: ZxdgOutputManagerV1 = globals
+        .bind(&qh, 1..=3, ())
+        .map_err(|e| Error(format!("xdg-output: {e}")))?;
+    let mut state = State {
+        compositor,
+        shm,
+        layer_shell,
+        xdg_manager,
+        outputs: vec![],
+        surface: Surface::default(),
+    };
+    let outputs: Vec<(u32, u32)> = globals.contents().with_list(|l| {
+        l.iter()
+            .filter(|g| g.interface == WlOutput::interface().name)
+            .map(|g| (g.name, g.version))
+            .collect()
+    });
+    for (name, version) in outputs {
+        state.add_output(globals.registry(), name, version, &qh);
+    }
+    // outputs' scale and logical geometry
+    queue.roundtrip(&mut state).map_err(err)?;
+    queue.roundtrip(&mut state).map_err(err)?;
+    log::info!(
+        "edge fx: wayland overlay, outputs {:?}",
+        state
+            .outputs
+            .iter()
+            .map(|o| (o.logical(), o.scale))
+            .collect::<Vec<_>>()
+    );
+    Ok(Link {
+        conn,
+        queue,
+        qh,
+        state,
+    })
+}
+
 impl Wayland {
     pub(crate) fn new() -> Result<Self, Error> {
-        let conn = Connection::connect_to_env().map_err(err)?;
-        let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(err)?;
-        let qh = queue.handle();
-        let compositor: WlCompositor = globals.bind(&qh, 4..=6, ()).map_err(err)?;
-        let shm: WlShm = globals.bind(&qh, 1..=1, ()).map_err(err)?;
-        let layer_shell: ZwlrLayerShellV1 = globals
-            .bind(&qh, 1..=4, ())
-            .map_err(|e| Error(format!("wlr-layer-shell: {e}")))?;
-        let xdg_manager: ZxdgOutputManagerV1 = globals
-            .bind(&qh, 1..=3, ())
-            .map_err(|e| Error(format!("xdg-output: {e}")))?;
-        let mut state = State {
-            compositor,
-            shm,
-            layer_shell,
-            xdg_manager,
-            outputs: vec![],
-            surface: Surface::default(),
-        };
-        let outputs: Vec<(u32, u32)> = globals.contents().with_list(|l| {
-            l.iter()
-                .filter(|g| g.interface == WlOutput::interface().name)
-                .map(|g| (g.name, g.version))
-                .collect()
-        });
-        for (name, version) in outputs {
-            state.add_output(globals.registry(), name, version, &qh);
-        }
-        // outputs' scale and logical geometry
-        queue.roundtrip(&mut state).map_err(err)?;
-        queue.roundtrip(&mut state).map_err(err)?;
-        log::info!(
-            "edge fx: wayland overlay, outputs {:?}",
-            state
-                .outputs
-                .iter()
-                .map(|o| (o.logical(), o.scale))
-                .collect::<Vec<_>>()
-        );
+        let Link {
+            conn,
+            queue,
+            qh,
+            state,
+        } = connect()?;
         Ok(Self {
             _conn: conn,
             queue,
@@ -245,8 +277,43 @@ impl Wayland {
             overlay: None,
             pipe: Pipe::new().map_err(err)?,
             broken: false,
+            retry: None,
             last_frame: Instant::now(),
         })
+    }
+
+    /// Reconnects after the compositor went away (a restart, a logout): without
+    /// this the overlay would stay disabled for the rest of the process's life.
+    /// Called when something is about to be shown, so an idle process never polls;
+    /// failed attempts back off, a compositor that is still starting up is not hammered.
+    fn reconnect(&mut self) {
+        if !self.broken {
+            return;
+        }
+        let now = Instant::now();
+        if self.retry.is_some_and(|(at, _)| now < at) {
+            return;
+        }
+        match connect() {
+            Ok(link) => {
+                log::info!("edge fx: reconnected to the wayland compositor");
+                // the waker pipe stays: the effect thread handed its write end out
+                self._conn = link.conn;
+                self.queue = link.queue;
+                self.qh = link.qh;
+                self.state = link.state;
+                self.overlay = None;
+                self.broken = false;
+                self.retry = None;
+            }
+            Err(e) => {
+                let wait = self
+                    .retry
+                    .map_or(RECONNECT_MIN, |(_, w)| (w * 2).min(RECONNECT_MAX));
+                log::debug!("edge fx: wayland reconnect failed ({e}), next try in {wait:?}");
+                self.retry = Some((now + wait, wait));
+            }
+        }
     }
 
     fn output_for(&self, output: Rect, point: Point) -> Option<&Output> {
@@ -297,8 +364,9 @@ impl Wayland {
 
     fn fail(&mut self, what: &str) -> bool {
         let proto = self._conn.protocol_error();
-        log::warn!("edge fx: wayland connection lost ({what}; protocol error: {proto:?}), overlay disabled");
+        log::warn!("edge fx: wayland connection lost ({what}; protocol error: {proto:?}), overlay disabled until it can reconnect");
         self.broken = true;
+        self.retry = None;
         self.overlay = None;
         false
     }
@@ -435,6 +503,10 @@ fn new_buf(shm: &WlShm, qh: &QueueHandle<State>, w: i32, h: i32) -> Option<Buf> 
 }
 
 impl Backend for Wayland {
+    fn revive(&mut self) {
+        self.reconnect();
+    }
+
     fn place(&mut self, edge: Edge, output: Rect, point: Point) -> Option<(Place, Point)> {
         let out = self.output_for(output, point)?;
         let r = out.logical()?;
