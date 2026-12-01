@@ -113,6 +113,9 @@ dwell 满足时小条消失（鼠标越界），鼠标拉回内部时小条立�
   推 UOS 的左边缘），控制权立即回到 Windows，Windows 光标出现在当初越界出去的那条边上
   （往里缩 8 px，不会马上又越界回去）。
 - **热键**：按 **右 Alt**（`release_bind = ["KeyRightalt"]`），光标回到 Windows。
+- **远端强制断开全局快捷键（兜底）**：默认依次尝试 `Ctrl+Alt+Q` → `Ctrl+Alt+X` → `Ctrl+Shift+Q`（`connect.ps1` 自动在远端桌面环境注册，支持 Deepin 25 / UOS V20 / 银河麒麟 V10 UKUI / GNOME）。
+  万一推边和右 Alt 都失效，直接按该快捷键会执行 `~/.local/bin/lan-mouse-disconnect.sh`：先发送 HMAC 签名的 `Enter` 包让 Windows 毫秒级立刻收回光标，再强杀并自动重启一个干净的远端 `lan-mouse` 进程，下次滑过去仍可继续使用。
+  若默认备选全被占用，`connect.ps1` 会提示占用项并让你手动输入其他快捷键；注册成功后保存到 `.connect-config.json` 并在结束横幅打印最终快捷键。也可用 `-DisconnectHotkey <快捷键>` 覆盖或 `-DisconnectHotkey none` 跳过。
 
 边缘交回的几个约束（都是为了防误触）：
 

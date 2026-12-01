@@ -159,7 +159,7 @@ async fn handle_incoming_event(
             log::info!("got Ack from {addr} → state=Sending");
             server.set_state(State::Sending)
         }
-        (ProtoEvent::Enter(_), _) => {
+        (ProtoEvent::Enter(serial), _) => {
             log::info!("got Enter from {addr} → state=Receiving (this releases pointer back to Windows)");
             // 对端每个事件都会重发 Enter 直到收到 Ack：只有第一次算"控制权到了这边"
             let fresh = if edge_return {
@@ -175,6 +175,15 @@ async fn handle_incoming_event(
                         edge: super::fx_edge(pos),
                         at: None,
                     });
+                }
+                if serial == FORCE_RETURN_SERIAL {
+                    notify_force_return(addr.ip());
+                }
+            }
+            if serial == FORCE_RETURN_SERIAL {
+                // 强制切回包来自远端脚本的临时 UDP 端口：不要用临时端口覆盖对端守护进程端口
+                if let Some((c, s)) = server.client_manager.borrow_mut().get_mut(handle) {
+                    s.active_addr = Some(SocketAddr::new(addr.ip(), c.port));
                 }
             }
             server.set_state(State::Receiving);
@@ -231,4 +240,125 @@ fn activate_client_if_exists(
     // set addr as new default for this client
     client_state.active_addr = Some(addr);
     Some(handle)
+}
+
+/// Magic serial sent by remote `lan-mouse-disconnect.sh` ("LMFR") so the local
+/// Windows host knows the cursor was force-returned via remote hotkey and can
+/// show a local desktop notification.
+const FORCE_RETURN_SERIAL: u32 = 0x4C4D_4652;
+
+#[cfg(not(windows))]
+fn notify_force_return(_peer: std::net::IpAddr) {}
+
+#[cfg(windows)]
+fn notify_force_return(peer: std::net::IpAddr) {
+    use std::{ffi::c_void, ptr, thread, time::Duration};
+
+    const HWND_MESSAGE: *mut c_void = -3isize as *mut c_void;
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_DELETE: u32 = 0x0000_0002;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
+    const NIIF_NOSOUND: u32 = 0x0000_0010;
+    const IDI_INFORMATION: *const u16 = 32516 as *const u16;
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        hwnd: *mut c_void,
+        uid: u32,
+        uflags: u32,
+        ucallback_message: u32,
+        hicon: *mut c_void,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        utimeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        hballoon_icon: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: *mut c_void,
+            hmenu: *mut c_void,
+            hinstance: *mut c_void,
+            lpparam: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn LoadIconW(hinstance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
+    }
+
+    fn copy_wide(dst: &mut [u16], s: &str) {
+        let mut i = 0;
+        for u in s.encode_utf16() {
+            if i + 1 >= dst.len() {
+                break;
+            }
+            dst[i] = u;
+            i += 1;
+        }
+        dst[i] = 0;
+    }
+
+    let _ = thread::Builder::new()
+        .name("lan-mouse-toast".into())
+        .spawn(move || unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let mut nid: NotifyIconDataW = std::mem::zeroed();
+            nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+            nid.hwnd = hwnd;
+            nid.uid = 1;
+            nid.uflags = NIF_ICON | NIF_TIP | NIF_INFO;
+            nid.hicon = LoadIconW(ptr::null_mut(), IDI_INFORMATION);
+            copy_wide(&mut nid.sz_tip, "lan-mouse");
+            copy_wide(&mut nid.sz_info_title, "lan-mouse");
+            copy_wide(
+                &mut nid.sz_info,
+                &format!("已从 {peer} 强制切回本机（远端已重置，可继续使用）"),
+            );
+            nid.dw_info_flags = NIIF_INFO | NIIF_NOSOUND;
+            nid.utimeout_or_version = 3000;
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                thread::sleep(Duration::from_millis(4000));
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            DestroyWindow(hwnd);
+        });
 }

@@ -117,6 +117,7 @@ param(
     [string]$Hostname,
     [string]$AuthKey,
     [int]$DwellMs,
+    [string]$DisconnectHotkey,
     [int]$ClipsyncPort = 4243,
     [int]$FileDataPort = 4645,
     [switch]$NoClipsync,
@@ -176,6 +177,7 @@ function Show-Help {
     Write-Host "    -WinHostIp ip       Win 在远端可见的 IP（默认 192.168.137.1，会按 SSH 源 IP 自动校正）"
     Write-Host "    -Hostname name      远端在 toml 里的显示名（默认 uos）"
     Write-Host "    -DwellMs n          鼠标顶边多少毫秒才越界（防误触，0=碰边即过）"
+    Write-Host "    -DisconnectHotkey k 远端强制断开全局快捷键（默认 Ctrl+Alt+Q，被占用时提示另设；none=跳过）"
     Write-Host "    -AuthKey key        两端共享认证 key（默认自动生成并存盘，全部远端共享）"
     Write-Host "    -ClipsyncPort n     剪贴板同步 TCP 端口（默认 4243）"
     Write-Host "    -NoClipsync         关闭剪贴板同步"
@@ -308,6 +310,9 @@ function Resolve-ExistingConfig {
         Port      = $sel.Port
         Hostname  = $sel.Hostname
     }
+    if ($sel.PSObject.Properties.Name -contains 'DisconnectHotkey') {
+        $flat | Add-Member -NotePropertyName DisconnectHotkey -NotePropertyValue $sel.DisconnectHotkey
+    }
     foreach ($k in 'DwellMs','AuthKey') {
         if ($script:ConfigDoc.PSObject.Properties.Name -contains $k) {
             $flat | Add-Member -NotePropertyName $k -NotePropertyValue $script:ConfigDoc.$k
@@ -325,6 +330,9 @@ function Save-Config($cfg) {
         WinHostIp = $cfg.WinHostIp
         Port      = $cfg.Port
         Hostname  = $cfg.Hostname
+    }
+    if (($cfg.PSObject.Properties.Name -contains 'DisconnectHotkey') -and -not [string]::IsNullOrWhiteSpace($cfg.DisconnectHotkey)) {
+        $entry | Add-Member -NotePropertyName DisconnectHotkey -NotePropertyValue $cfg.DisconnectHotkey
     }
     if ($script:RemoteIndex -lt $remotes.Count) { $remotes[$script:RemoteIndex] = $entry }
     else { $remotes = @($remotes) + @($entry); $script:RemoteIndex = $remotes.Count - 1 }
@@ -1168,6 +1176,520 @@ printf "activate 0\nlist\n" | timeout 4 "`$HOME/.cargo/bin/lan-mouse" -f cli 2>&
     }
 }
 
+# ---------- remote force-disconnect global hotkey ----------
+function Parse-DisconnectHotkey {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $s = $Raw.Trim()
+    if ($s -match '^(none|off|disable|skip)$') {
+        return [PSCustomObject]@{ Skip = $true; Display = 'none' }
+    }
+    # 兼容 "Ctrl+Alt+Q" / "<Control><Alt>Q" / "Ctrl + Alt + q" 等写法
+    $mods = New-Object System.Collections.Generic.HashSet[string]
+    $key  = $null
+    $norm = $s -replace '>\s*', '+' -replace '<', '' -replace '\s+', ''
+    $parts = @($norm -split '\+' | Where-Object { $_ -ne '' })
+    foreach ($p in $parts) {
+        switch -Regex ($p) {
+            '^(?i)(ctrl|control|ctl|primary)$' { [void]$mods.Add('Ctrl') }
+            '^(?i)(alt|mod1)$'                 { [void]$mods.Add('Alt') }
+            '^(?i)shift$'                      { [void]$mods.Add('Shift') }
+            '^(?i)(super|win|meta|mod4)$'      { [void]$mods.Add('Super') }
+            default {
+                if ($null -ne $key) { return $null } # 多个主键，非法
+                $key = $p
+            }
+        }
+    }
+    if ($mods.Count -eq 0 -or [string]::IsNullOrWhiteSpace($key)) { return $null }
+    if ($key -notmatch '^[A-Za-z0-9_]+$') { return $null }
+
+    $order = @('Ctrl', 'Alt', 'Shift', 'Super') | Where-Object { $mods.Contains($_) }
+    $keyDisplay = if ($key.Length -eq 1) { $key.ToUpperInvariant() } else { $key }
+    $keyGtk     = if ($key.Length -eq 1) { $key.ToLowerInvariant() } else { $key }
+    $keyDeepin  = if ($key.Length -eq 1) { $key.ToUpperInvariant() } else { $key }
+
+    $gtkMods = ($order | ForEach-Object {
+        switch ($_) {
+            'Ctrl'  { '<Control>' }
+            'Alt'   { '<Alt>' }
+            'Shift' { '<Shift>' }
+            'Super' { '<Super>' }
+        }
+    }) -join ''
+
+    $ukuiMods = ($order | ForEach-Object {
+        switch ($_) {
+            'Ctrl'  { '<Ctrl>' }
+            'Alt'   { '<Alt>' }
+            'Shift' { '<Shift>' }
+            'Super' { '<Win>' }
+        }
+    }) -join ''
+
+    return [PSCustomObject]@{
+        Skip    = $false
+        Display = (($order + @($keyDisplay)) -join '+')
+        Gtk     = ($gtkMods + $keyGtk)
+        Ukui    = ($ukuiMods + $keyGtk)
+        Deepin  = ($gtkMods + $keyDeepin)
+        Kwin    = (($order + @($keyDisplay)) -join '+')
+    }
+}
+
+function Invoke-RemoteHotkeySetup {
+    param($Parsed)
+    $envPrefix = "export LM_HK_DISPLAY='$($Parsed.Display)' LM_HK_GTK='$($Parsed.Gtk)' LM_HK_UKUI='$($Parsed.Ukui)' LM_HK_DEEPIN='$($Parsed.Deepin)' LM_HK_KWIN='$($Parsed.Kwin)'"
+    $script = $script:SessionEnvDetect + "`n" + $envPrefix + "`n" + @'
+set -e
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/lan-mouse-disconnect.sh" << 'SHEOF'
+#!/bin/sh
+# Force-disconnect lan-mouse and immediately hand control back to Windows.
+# Send HMAC-SHA256 signed ProtoEvent::Enter(0) first so Windows releases the
+# pointer in <10ms instead of waiting 6s for 3 ping timeouts.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - << 'PY' 2>/dev/null || true
+import hashlib, hmac, os, re, socket, struct, time
+
+cfg_path = os.path.expanduser("~/.config/lan-mouse/config.toml")
+try:
+    text = open(cfg_path, encoding="utf-8", errors="ignore").read()
+except OSError:
+    raise SystemExit(0)
+
+m_key = re.search(r'^\s*authentication_key\s*=\s*"([^"]+)"', text, re.M)
+if not m_key:
+    raise SystemExit(0)
+key = m_key.group(1).encode("utf-8")
+
+ports = [int(p) for p in re.findall(r'^\s*port\s*=\s*(\d+)', text, re.M)]
+port = ports[-1] if ports else 4242
+
+ips = []
+for blk in re.findall(r'ips\s*=\s*\[([^\]]+)\]', text):
+    ips.extend(re.findall(r'"([^"]+)"', blk))
+if not ips:
+    raise SystemExit(0)
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    for counter in (1, 2, 3):
+        # [counter: u64 BE][EventType::Enter(8): u8][FORCE_RETURN_SERIAL: u32 BE][HMAC-SHA256: 32B]
+        payload = struct.pack(">QBI", counter, 8, 0x4C4D4652)
+        tag = hmac.new(key, payload, hashlib.sha256).digest()
+        pkt = payload + tag
+        for ip in ips:
+            try:
+                sock.sendto(pkt, (ip, port))
+            except OSError:
+                pass
+        time.sleep(0.015)
+finally:
+    sock.close()
+PY
+fi
+pkill -x lan-mouse 2>/dev/null || true
+sleep 0.2
+pkill -9 -x lan-mouse 2>/dev/null || true
+# 立刻重启一个干净的远端 lan-mouse，下次滑过来仍可继续使用
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+if [ -z "$WAYLAND_DISPLAY" ]; then
+    for s in "$XDG_RUNTIME_DIR"/treeland.socket "$XDG_RUNTIME_DIR"/wayland-*; do
+        case "$s" in *.lock) continue ;; esac
+        if [ -S "$s" ]; then
+            export WAYLAND_DISPLAY="$(basename "$s")"
+            break
+        fi
+    done
+fi
+if [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; then
+    export DISPLAY=:0
+fi
+if [ -x "$HOME/.cargo/bin/lan-mouse" ]; then
+    # 用 systemd-run --user 脱离快捷键自身的瞬态 cgroup，避免脚本退出时被 systemd/dde-am 连坐杀掉
+    if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --no-block --collect \
+        --setenv="XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" \
+        --setenv="DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" \
+        ${WAYLAND_DISPLAY:+--setenv="WAYLAND_DISPLAY=$WAYLAND_DISPLAY"} \
+        ${DISPLAY:+--setenv="DISPLAY=$DISPLAY"} \
+        /bin/sh -c 'exec "$HOME/.cargo/bin/lan-mouse" -d > /tmp/lan-mouse.log 2>&1 < /dev/null' \
+        >/dev/null 2>&1; then
+        :
+    else
+        setsid nohup "$HOME/.cargo/bin/lan-mouse" -d > /tmp/lan-mouse.log 2>&1 < /dev/null &
+    fi
+fi
+SHEOF
+chmod +x "$HOME/.local/bin/lan-mouse-disconnect.sh"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "UNSUPPORTED|python3 not found"
+    exit 0
+fi
+
+python3 - << 'PYEOF'
+import json, os, re, shutil, subprocess
+
+NAME = "lan-mouse 强制断开"
+ACTION = os.path.expanduser("~/.local/bin/lan-mouse-disconnect.sh")
+HK_DISPLAY = os.environ["LM_HK_DISPLAY"]
+HK_GTK = os.environ["LM_HK_GTK"]
+HK_UKUI = os.environ["LM_HK_UKUI"]
+HK_DEEPIN = os.environ["LM_HK_DEEPIN"]
+HK_KWIN = os.environ["LM_HK_KWIN"]
+
+def run(cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+def norm_hotkey(s):
+    if not s:
+        return None
+    s = s.strip().strip("'\"")
+    if not s or s.lower() in ("none", "disabled", "default"):
+        return None
+    t = re.sub(r">\s*", "+", s).replace("<", "")
+    parts = [p.strip() for p in t.split("+") if p.strip()]
+    mods = set()
+    key = None
+    for p in parts:
+        pl = p.lower()
+        if pl in ("ctrl", "control", "ctl", "primary"):
+            mods.add("ctrl")
+        elif pl in ("alt", "mod1"):
+            mods.add("alt")
+        elif pl == "shift":
+            mods.add("shift")
+        elif pl in ("super", "win", "meta", "mod4"):
+            mods.add("super")
+        else:
+            if key is not None:
+                return None
+            key = pl
+    if not mods or not key:
+        return None
+    return (frozenset(mods), key)
+
+target_norm = norm_hotkey(HK_DISPLAY)
+
+def try_deepin25():
+    if not shutil.which("gdbus"):
+        return False
+    r = run(["gdbus", "introspect", "--session",
+             "--dest", "org.deepin.dde.Keybinding1",
+             "--object-path", "/org/deepin/dde/Keybinding1"])
+    if r.returncode != 0 or "LookupConflictShortcut" not in r.stdout:
+        return False
+
+    our_id = None
+    s = run(["gdbus", "call", "--session",
+             "--dest", "org.deepin.dde.Keybinding1",
+             "--object-path", "/org/deepin/dde/Keybinding1",
+             "--method", "org.deepin.dde.Keybinding1.SearchShortcuts", NAME])
+    if s.returncode == 0:
+        m = re.search(r"\('([^']+)',\s*'lan-mouse 强制断开'", s.stdout)
+        if m:
+            our_id = m.group(1)
+
+    c = run(["gdbus", "call", "--session",
+             "--dest", "org.deepin.dde.Keybinding1",
+             "--object-path", "/org/deepin/dde/Keybinding1",
+             "--method", "org.deepin.dde.Keybinding1.LookupConflictShortcut", HK_DEEPIN])
+    if c.returncode == 0:
+        # Format: (('id', 'Name', 'Cat', ['<Control><Alt>Q'], '显示名', '分类', ...),)
+        m = re.search(r"\(\('([^']*)',\s*'([^']*)',\s*'([^']*)',\s*\[[^\]]*\],\s*'([^']*)',\s*'([^']*)'", c.stdout)
+        if m and m.group(1):
+            cid, cname, ccat, disp_name, disp_cat = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            if cid != our_id:
+                label = f"{disp_name or cname} ({disp_cat or ccat}, {cid})"
+                print(f"CONFLICT|Deepin25|{label}")
+                return True
+
+    if our_id:
+        u = run(["gdbus", "call", "--session",
+                 "--dest", "org.deepin.dde.Keybinding1",
+                 "--object-path", "/org/deepin/dde/Keybinding1",
+                 "--method", "org.deepin.dde.Keybinding1.ModifyCustomShortcut",
+                 our_id, NAME, ACTION, HK_DEEPIN])
+    else:
+        u = run(["gdbus", "call", "--session",
+                 "--dest", "org.deepin.dde.Keybinding1",
+                 "--object-path", "/org/deepin/dde/Keybinding1",
+                 "--method", "org.deepin.dde.Keybinding1.AddCustomShortcut",
+                 NAME, ACTION, HK_DEEPIN])
+    if u.returncode == 0:
+        print(f"OK|Deepin25|{HK_DISPLAY}")
+    else:
+        print(f"ERR|Deepin25|{u.stderr.strip() or u.stdout.strip()}")
+    return True
+
+def try_uos20():
+    if not shutil.which("gdbus"):
+        return False
+    r = run(["gdbus", "introspect", "--session",
+             "--dest", "com.deepin.daemon.Keybinding",
+             "--object-path", "/com/deepin/daemon/Keybinding"])
+    if r.returncode != 0 or "AddCustomShortcut" not in r.stdout:
+        return False
+
+    def extract_gvariant_str(out):
+        m = re.search(r"\('(.*)',\)\s*$", out.strip(), re.S)
+        if not m:
+            return ""
+        return m.group(1).replace("\\'", "'").replace("\\\\", "\\")
+
+    our_id = None
+    all_r = run(["gdbus", "call", "--session",
+                 "--dest", "com.deepin.daemon.Keybinding",
+                 "--object-path", "/com/deepin/daemon/Keybinding",
+                 "--method", "com.deepin.daemon.Keybinding.ListAllShortcuts"])
+    if all_r.returncode == 0:
+        try:
+            items = json.loads(extract_gvariant_str(all_r.stdout) or "[]")
+            for it in items:
+                if it.get("Name") == NAME and it.get("Type") == 3:
+                    our_id = it.get("Id")
+                    break
+        except Exception:
+            pass
+
+    c = run(["gdbus", "call", "--session",
+             "--dest", "com.deepin.daemon.Keybinding",
+             "--object-path", "/com/deepin/daemon/Keybinding",
+             "--method", "com.deepin.daemon.Keybinding.LookupConflictingShortcut", HK_DEEPIN])
+    if c.returncode == 0:
+        raw = extract_gvariant_str(c.stdout)
+        if raw and raw != "null":
+            try:
+                info = json.loads(raw)
+                cid = info.get("Id", "")
+                if cid and cid != our_id:
+                    print(f"CONFLICT|UOS20|{info.get('Name', cid)} ({cid})")
+                    return True
+            except Exception:
+                pass
+
+    if our_id:
+        u = run(["gdbus", "call", "--session",
+                 "--dest", "com.deepin.daemon.Keybinding",
+                 "--object-path", "/com/deepin/daemon/Keybinding",
+                 "--method", "com.deepin.daemon.Keybinding.ModifyCustomShortcut",
+                 our_id, NAME, ACTION, HK_DEEPIN])
+    else:
+        u = run(["gdbus", "call", "--session",
+                 "--dest", "com.deepin.daemon.Keybinding",
+                 "--object-path", "/com/deepin/daemon/Keybinding",
+                 "--method", "com.deepin.daemon.Keybinding.AddCustomShortcut",
+                 NAME, ACTION, HK_DEEPIN])
+    if u.returncode == 0:
+        print(f"OK|UOS20|{HK_DISPLAY}")
+    else:
+        print(f"ERR|UOS20|{u.stderr.strip() or u.stdout.strip()}")
+    return True
+
+def try_ukui():
+    if not shutil.which("dconf") or not shutil.which("gsettings"):
+        return False
+    schemas = run(["gsettings", "list-relocatable-schemas"])
+    if schemas.returncode != 0 or "org.ukui.control-center.keybinding" not in schemas.stdout.splitlines():
+        return False
+
+    # 1. media-keys
+    mk = run(["gsettings", "list-recursively", "org.ukui.SettingsDaemon.plugins.media-keys"])
+    if mk.returncode == 0:
+        for line in mk.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and norm_hotkey(parts[2]) == target_norm:
+                print(f"CONFLICT|UKUI|ukui media-keys: {parts[1]} ({parts[2].strip()})")
+                return True
+
+    # 2. other custom keybindings under /org/ukui/desktop/keybindings/
+    dc = run(["dconf", "dump", "/org/ukui/desktop/keybindings/"])
+    if dc.returncode == 0:
+        sec = ""
+        sec_name = ""
+        for line in dc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                sec = line[1:-1]
+                sec_name = sec
+            elif line.startswith("name="):
+                sec_name = line.split("=", 1)[1].strip().strip("'\"")
+            elif line.startswith("binding=") and sec != "lan-mouse-disconnect":
+                val = line.split("=", 1)[1].strip().strip("'\"")
+                if norm_hotkey(val) == target_norm:
+                    print(f"CONFLICT|UKUI|自定义快捷键: {sec_name} ({val})")
+                    return True
+
+    # 3. kglobalshortcutsrc
+    kg = os.path.expanduser("~/.config/kglobalshortcutsrc")
+    if os.path.isfile(kg):
+        comp = ""
+        try:
+            with open(kg, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("[") and line.endswith("]"):
+                        comp = line[1:-1]
+                    elif "=" in line and not line.startswith("_k_"):
+                        k, v = line.split("=", 1)
+                        active_hk = v.split(",", 1)[0].strip()
+                        for part in active_hk.split("\t"):
+                            if norm_hotkey(part) == target_norm:
+                                print(f"CONFLICT|UKUI|KWin ({comp}): {k} ({part})")
+                                return True
+        except Exception:
+            pass
+
+    # 银河麒麟 UKUI 的 libkeybindings.so 用 g_desktop_app_info_new_from_filename(action)
+    # 启动自定义快捷键，action 必须是 .desktop 文件路径，直接写脚本路径会被静默忽略
+    desktop_dir = os.path.expanduser("~/.local/share/applications")
+    os.makedirs(desktop_dir, exist_ok=True)
+    desktop_path = os.path.join(desktop_dir, "lan-mouse-disconnect.desktop")
+    with open(desktop_path, "w", encoding="utf-8") as df:
+        df.write(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={NAME}\n"
+            f"Exec={ACTION}\n"
+            "NoDisplay=true\n"
+            "Terminal=false\n"
+        )
+
+    base = "/org/ukui/desktop/keybindings/lan-mouse-disconnect"
+    for k, v in [("name", NAME), ("action", desktop_path), ("binding", HK_UKUI)]:
+        w = run(["dconf", "write", f"{base}/{k}", f"'{v}'"])
+        if w.returncode != 0:
+            print(f"ERR|UKUI|{w.stderr.strip()}")
+            return True
+    print(f"OK|UKUI|{HK_DISPLAY}")
+    return True
+
+def try_gnome():
+    if not shutil.which("gsettings"):
+        return False
+    schemas = run(["gsettings", "list-schemas"])
+    if schemas.returncode != 0 or "org.gnome.settings-daemon.plugins.media-keys" not in schemas.stdout.splitlines():
+        return False
+    base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/lan-mouse-disconnect/"
+    cur = run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"])
+    paths = re.findall(r"'([^']+)'", cur.stdout) if cur.returncode == 0 else []
+    for p in paths:
+        if p == base:
+            continue
+        b = run(["gsettings", "get", f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{p}", "binding"])
+        if b.returncode == 0 and norm_hotkey(b.stdout) == target_norm:
+            n = run(["gsettings", "get", f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{p}", "name"])
+            print(f"CONFLICT|GNOME|{n.stdout.strip()} ({b.stdout.strip()})")
+            return True
+    if base not in paths:
+        paths.append(base)
+        arr = "[" + ", ".join(f"'{p}'" for p in paths) + "]"
+        run(["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", arr])
+    schema = f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{base}"
+    run(["gsettings", "set", schema, "name", NAME])
+    run(["gsettings", "set", schema, "command", ACTION])
+    run(["gsettings", "set", schema, "binding", HK_GTK])
+    print(f"OK|GNOME|{HK_DISPLAY}")
+    return True
+
+for fn in (try_deepin25, try_uos20, try_ukui, try_gnome):
+    if fn():
+        break
+else:
+    print("UNSUPPORTED|no supported desktop keybinding service")
+PYEOF
+'@
+    $out = Invoke-Ssh "bash -s" -Stdin $script
+    $line = ($out | Where-Object { $_ -match '^(OK|CONFLICT|UNSUPPORTED|ERR)\|' } | Select-Object -Last 1)
+    if (-not $line) {
+        return [PSCustomObject]@{ Status = 'ERR'; Detail = (($out -join "`n").Trim()) }
+    }
+    $parts = $line -split '\|', 3
+    return [PSCustomObject]@{
+        Status = $parts[0]
+        De     = if ($parts.Count -ge 2) { $parts[1] } else { '' }
+        Detail = if ($parts.Count -ge 3) { $parts[2] } else { '' }
+    }
+}
+
+function Ensure-RemoteDisconnectHotkey {
+    param($Cfg)
+    $explicit = $script:DisconnectHotkeyExplicit -or
+        ($Cfg -and ($Cfg.PSObject.Properties.Name -contains 'DisconnectHotkey') -and -not [string]::IsNullOrWhiteSpace($Cfg.DisconnectHotkey))
+    $raw = $script:ResolvedDisconnectHotkey
+    if ([string]::IsNullOrWhiteSpace($raw)) { $raw = 'Ctrl+Alt+Q' }
+
+    # 未显式指定时按默认顺序自动尝试，全部被占用才提示手动输入
+    $fallbacks = if (-not $explicit) { @('Ctrl+Alt+X', 'Ctrl+Shift+Q') } else { @() }
+    $fbIdx = 0
+
+    while ($true) {
+        $parsed = Parse-DisconnectHotkey $raw
+        if (-not $parsed) {
+            Write-Warn2 "强制断开快捷键格式无效: '$raw'（示例: Ctrl+Alt+Q、Ctrl+Alt+X、Ctrl+Shift+Q）"
+            $in = Read-Host "  请重新输入强制断开快捷键（直接回车跳过）"
+            if ([string]::IsNullOrWhiteSpace($in)) {
+                $script:ResolvedDisconnectHotkey = '未配置'
+                Write-Sub "已跳过远端强制断开快捷键配置"
+                return
+            }
+            $raw = $in
+            continue
+        }
+        if ($parsed.Skip) {
+            $script:ResolvedDisconnectHotkey = '未配置'
+            Write-Sub "远端强制断开快捷键: 已禁用 (-DisconnectHotkey none)"
+            return
+        }
+
+        $res = Invoke-RemoteHotkeySetup -Parsed $parsed
+        switch ($res.Status) {
+            'OK' {
+                $script:ResolvedDisconnectHotkey = $parsed.Display
+                Write-OK ("远端强制断开快捷键已配置: " + $parsed.Display + " (" + $res.De + ")")
+                if ($Cfg) {
+                    $oldVal = if ($Cfg.PSObject.Properties.Name -contains 'DisconnectHotkey') { "$($Cfg.DisconnectHotkey)" } else { '' }
+                    if ($oldVal -ne $parsed.Display) {
+                        if ($Cfg.PSObject.Properties.Name -contains 'DisconnectHotkey') { $Cfg.DisconnectHotkey = $parsed.Display }
+                        else { $Cfg | Add-Member -NotePropertyName DisconnectHotkey -NotePropertyValue $parsed.Display -Force }
+                        Save-Config $Cfg
+                    }
+                }
+                return
+            }
+            'CONFLICT' {
+                Write-Warn2 ("远端快捷键 " + $parsed.Display + " 已被占用 (" + $res.De + "): " + $res.Detail)
+                if ($fbIdx -lt $fallbacks.Count) {
+                    $next = $fallbacks[$fbIdx]
+                    $fbIdx++
+                    Write-Sub ("自动尝试备选快捷键: " + $next)
+                    $raw = $next
+                    continue
+                }
+                $in = Read-Host "  请输入其他强制断开快捷键（如 Ctrl+Alt+BackSpace，直接回车跳过）"
+                if ([string]::IsNullOrWhiteSpace($in)) {
+                    $script:ResolvedDisconnectHotkey = '未配置'
+                    Write-Sub "已跳过远端强制断开快捷键配置（可稍后用 -DisconnectHotkey 重新设置）"
+                    return
+                }
+                $raw = $in
+            }
+            'UNSUPPORTED' {
+                $script:ResolvedDisconnectHotkey = '未配置'
+                Write-Warn2 ("远端未检测到支持的桌面快捷键服务，跳过全局快捷键配置: " + $res.Detail)
+                return
+            }
+            default {
+                $script:ResolvedDisconnectHotkey = '未配置'
+                Write-Warn2 ("远端快捷键配置失败（不影响正常使用）: " + $res.Detail)
+                return
+            }
+        }
+    }
+}
+
 # ---------- local (Windows) daemon ----------
 function Get-ResolvedRemotes {
     # 配置里的全部远端（选中的那个换成本次 resolved 值；-Target 新主机场景追加到末尾），
@@ -1402,6 +1924,12 @@ if ($PSBoundParameters.ContainsKey('DwellMs'))   {
     if ($cfg.PSObject.Properties.Name -contains 'DwellMs') { $cfg.DwellMs = $DwellMs }
     else { $cfg | Add-Member -NotePropertyName DwellMs -NotePropertyValue $DwellMs -Force }
 }
+$script:DisconnectHotkeyExplicit = $false
+if ($PSBoundParameters.ContainsKey('DisconnectHotkey')) {
+    $script:DisconnectHotkeyExplicit = $true
+    if ($cfg.PSObject.Properties.Name -contains 'DisconnectHotkey') { $cfg.DisconnectHotkey = $DisconnectHotkey }
+    else { $cfg | Add-Member -NotePropertyName DisconnectHotkey -NotePropertyValue $DisconnectHotkey -Force }
+}
 
 # 落到 script-scope 变量供函数引用
 $script:ResolvedTarget    = $cfg.Target
@@ -1416,6 +1944,7 @@ if ($script:ResolvedTarget -notmatch '@') {
     $script:ResolvedTarget = "$u@$($script:ResolvedTarget)"
 }
 $script:ResolvedDwellMs   = if ($cfg.PSObject.Properties.Name -contains 'DwellMs') { [int]$cfg.DwellMs } else { 0 }
+$script:ResolvedDisconnectHotkey = if (($cfg.PSObject.Properties.Name -contains 'DisconnectHotkey') -and -not [string]::IsNullOrWhiteSpace($cfg.DisconnectHotkey)) { $cfg.DisconnectHotkey } else { 'Ctrl+Alt+Q' }
 $script:ResolvedClipsyncPort = if ($PSBoundParameters.ContainsKey('ClipsyncPort')) { $ClipsyncPort } else { 4243 }
 $script:ResolvedFileDataPort = if ($PSBoundParameters.ContainsKey('FileDataPort')) { $FileDataPort } else { 4645 }
 $script:ResolvedClipsyncTarget = ($cfg.Target -replace '^.*@','' -replace ':.*$','')
@@ -1539,6 +2068,7 @@ if ($needInstall) {
     Start-RemoteDaemon
     Activate-Remote
     Start-RemoteClipsync
+    Ensure-RemoteDisconnectHotkey -Cfg $cfg
 } elseif ($state.RUNNING -ne 'yes') {
     if ($needPerms) {
         Write-Step "[3a/4] 修复 /dev/uinput 权限（需要 sudo）"
@@ -1552,6 +2082,7 @@ if ($needInstall) {
     Start-RemoteDaemon
     Activate-Remote
     Start-RemoteClipsync
+    Ensure-RemoteDisconnectHotkey -Cfg $cfg
 } else {
     Write-Step "[3/4] 远端 daemon 已在运行 — 检查 toml + 重新激活"
     if (Ensure-RemoteConfig) {
@@ -1560,6 +2091,7 @@ if ($needInstall) {
     }
     Activate-Remote
     Start-RemoteClipsync
+    Ensure-RemoteDisconnectHotkey -Cfg $cfg
 }
 
 Write-Step ("[4/4] Windows 端  dwell=" + $script:ResolvedDwellMs + "ms")
@@ -1573,6 +2105,7 @@ Write-Host ""
 Write-Host "  ====================  OK  ====================" -ForegroundColor Green
 Write-Host ("  鼠标向 " + $script:ResolvedDirection + " 滑出 Windows 屏幕边缘 -> 越界到远端")
 Write-Host  "  释放快捷键: 右 Alt"
+Write-Host  "  强制断开  : $($script:ResolvedDisconnectHotkey)（在远端直接按，立即切回 Windows 并重置远端 lan-mouse）"
 Write-Host  "  停止两端  : .\connect.ps1 -Stop"
 Write-Host  "  改方向    : .\connect.ps1 -Setup        (重跑向导)"
 Write-Host  "                .\connect.ps1 -Direction right  (一次性覆盖)"
