@@ -11,8 +11,11 @@
 //! 合成器没有 data-control（或不在 Wayland 会话）时退回 xclip / wl-copy，只给
 //! `x-special/gnome-copied-files` 一种。
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use wayland_client::{
     delegate_noop, event_created_child,
@@ -36,8 +39,8 @@ const MIME_GNOME: &str = "x-special/gnome-copied-files";
 pub fn write_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
     let (uri_list, gnome) = clipboard_payloads(paths);
     let native = set_selection(vec![
-        (MIME_URI_LIST.to_string(), uri_list.into_bytes()),
-        (MIME_GNOME.to_string(), gnome.clone().into_bytes()),
+        (MIME_URI_LIST.to_string(), Arc::new(uri_list.into_bytes())),
+        (MIME_GNOME.to_string(), Arc::new(gnome.clone().into_bytes())),
     ]);
     match native {
         Ok(()) => Ok(()),
@@ -60,12 +63,12 @@ pub fn write_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 struct State {
-    payloads: Vec<(String, Vec<u8>)>,
+    payloads: Vec<(String, Arc<Vec<u8>>)>,
     cancelled: bool,
 }
 
 /// 用 data-control 设置剪贴板（多 MIME 类型），起后台线程持续应答直到被别人接管。
-pub fn set_selection(payloads: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+pub fn set_selection(payloads: Vec<(String, Arc<Vec<u8>>)>) -> Result<(), String> {
     std::env::var_os("WAYLAND_DISPLAY").ok_or("WAYLAND_DISPLAY not set")?;
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut queue) =
@@ -109,6 +112,41 @@ pub fn set_selection(payloads: Vec<(String, Vec<u8>)>) -> Result<(), String> {
     Ok(())
 }
 
+/// 向合成器传入的管道写完整个 payload：wlroots XWayland 桥接（INCR 分片传输）传入的 fd
+/// 带 `O_NONBLOCK`，标准库 `write_all` 写满 64 KiB 管道缓冲后会直接报 `WouldBlock` 退出、
+/// 截断图片；这里重试 `WouldBlock` 并在独立线程里写，既不阻塞 Wayland 事件循环也不截断。
+fn write_pipe_nonblocking(fd: OwnedFd, data: &[u8], mime_type: &str) {
+    const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+    let mut f = std::fs::File::from(fd);
+    let mut pos = 0;
+    let mut stalled_since: Option<Instant> = None;
+    while pos < data.len() {
+        match f.write(&data[pos..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                pos += n;
+                stalled_since = None;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let start = *stalled_since.get_or_insert_with(Instant::now);
+                if start.elapsed() >= STALL_TIMEOUT {
+                    log::debug!(
+                        "wl-selection: write {mime_type} timed out at {pos}/{}",
+                        data.len()
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => {
+                log::debug!("wl-selection: write {mime_type}: {e}");
+                break;
+            }
+        }
+    }
+}
+
 impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
     fn event(
         state: &mut Self,
@@ -121,9 +159,12 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
                 if let Some((_, data)) = state.payloads.iter().find(|(m, _)| *m == mime_type) {
-                    let mut f = std::fs::File::from(fd);
-                    if let Err(e) = f.write_all(data) {
-                        log::debug!("wl-selection: write {mime_type}: {e}");
+                    let data = Arc::clone(data);
+                    if let Err(e) = std::thread::Builder::new()
+                        .name("wl-sel-send".into())
+                        .spawn(move || write_pipe_nonblocking(fd, &data, &mime_type))
+                    {
+                        log::debug!("wl-selection: spawn writer failed: {e}");
                     }
                 }
             }

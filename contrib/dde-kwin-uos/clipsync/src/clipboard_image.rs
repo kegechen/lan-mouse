@@ -294,14 +294,25 @@ pub fn read_x11_png() -> Option<Vec<u8>> {
     read_bytes("xclip", &["-selection", "clipboard", "-t", MIME_PNG, "-o"])
 }
 
+/// deepin 25 (treeland) 的 `dde-clipboard-daemon` 会立刻读走并接管没有此标记的剪贴板；
+/// 但它向 XWayland 的 `O_NONBLOCK` 管道回写时会在 64 KiB 处截断，导致 XWayland 应用（如微信
+/// `QT_QPA_PLATFORM=xcb`）粘贴 >64 KiB 截图时 `libpng error: Read Error`。
+/// clipsync 常驻且由 `wl-selection` 线程持续应答，带上此标记让守护进程不抢所有权；
+/// `dde-clipboard` 剪贴板历史界面不看此标记，仍能正常显示截图。
+#[cfg(unix)]
+const MIME_DEEPIN_SAVED: &str = "application/x.deepin-clipboard-daemon.saved-for-wayland";
+
 /// 写本机剪贴板：PNG 原样交出去，Linux 这边不需要像素。
 #[cfg(unix)]
 pub fn write_local(item: &ImageItem, _decoded: Option<Rgba>) -> Result<(), String> {
-    let png = item.png.as_slice();
-    match crate::file::wl_selection::set_selection(vec![(MIME_PNG.to_string(), png.to_vec())]) {
+    match crate::file::wl_selection::set_selection(vec![
+        (MIME_PNG.to_string(), Arc::clone(&item.png)),
+        (MIME_DEEPIN_SAVED.to_string(), Arc::new(Vec::new())),
+    ]) {
         Ok(()) => Ok(()),
         Err(e) => {
             log::debug!("data-control image selection failed ({e}); falling back to wl-copy/xclip");
+            let png = item.png.as_slice();
             let r1 = crate::clipboard_text::unix_write_via("wl-copy", &["-t", MIME_PNG], png);
             let r2 = crate::clipboard_text::unix_write_via(
                 "xclip",
