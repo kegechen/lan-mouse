@@ -44,7 +44,9 @@ Get-Help .\connect.ps1 -Examples
 | `-Force` | — | 强制覆盖配置：方向被其它远端占用时，移除旧远端、由本次目标接管 |
 | `-Rebuild` | — | 远端强制重新打包源码 + 编译（修复损坏的安装 / 拉新 patch） |
 | `-ForgetSudo` | — | 清除本远端记住的 sudo 密码（密码改了会自动重问，一般不用） |
-| `-Stop` | — | 停止两端 daemon |
+| `-Stop` | — | 停止两端 daemon（Windows 本机只有一个 daemon，**所有远端一起断**） |
+| `-Disconnect` | — | **只断开选中的这一台远端**（用 `-Remote` / `-Target` 选），其它远端不受影响 |
+| `-Remote N/片段` | 第 1 台 | 配置里有多台远端时选连哪台：数字 = `Remotes` 下标（0 起），其它 = 按 IP / Hostname 片段匹配 |
 
 CLI 参数会覆盖 `.connect-config.json` 的值（一次性，不写回）。
 
@@ -66,7 +68,13 @@ CLI 参数会覆盖 `.connect-config.json` 的值（一次性，不写回）。
 # UOS 在右边、防误触越界（200ms dwell）
 .\connect.ps1 -Direction right -DwellMs 200
 
-# 停掉两端 daemon
+# 多台远端：连第 3 台（按 IP 片段选也行：-Remote 192.168.40.66）
+.\connect.ps1 -Remote 2
+
+# 只断开其中一台（比如 top 方向那台），其它远端保持连接
+.\connect.ps1 -Remote 192.168.40.66 -Disconnect
+
+# 停掉两端 daemon（所有远端一起断）
 .\connect.ps1 -Stop
 
 # 远端重拉源码重编（patch 更新后用）
@@ -122,6 +130,18 @@ dwell 满足时小条消失（鼠标越界），鼠标拉回内部时小条立�
 `no backend available`，说明二进制还是旧的，`-Rebuild` 一次。
 
 副作用：那条边最外侧 1 px 被 barrier 覆盖，点在屏幕最左一列像素上的点击会被吞掉（往里一点即可）。
+
+### X11 桌面（银河麒麟 V10、UOS V20 等）
+
+- **边缘液体动画**：X11 会话（daemon 环境里有 `DISPLAY`、没有 `WAYLAND_DISPLAY`）用一个点击穿透的透明
+  override-redirect 窗口来画，要求桌面开着合成（`_NET_WM_CM_S0` 有主）、有 SHAPE / RANDR 扩展。
+  远端 `/tmp/lan-mouse.log` 出现 `edge fx: x11 overlay, scale N` 即生效；`no x11 overlay (...)` 会写明原因
+  （比如没开合成）。
+- **推边缘交回 Windows + 双向动画**：远端二进制带 `x11_capture` 特性（`connect.ps1 -Rebuild` 已默认加上；
+  纯 Rust `x11rb`，不依赖 `libX11` / `libXtst` 开发包）。通过 XInput2 `XI_RawMotion` + RandR 被动监测光标
+  是否贴到朝 Windows 的外边缘，**不抓指针、不建遮挡窗口**，底部任务栏 / 面板的点击不受影响。
+  支持 `edge_return_only = true`、交回前 `edge_return_dwell_ms` 停留、以及吸进/摊开/冒出全套动画；
+  远端 `/tmp/lan-mouse.log` 出现 `using capture backend: X11` 与 `edge_return_only: passive edge barriers` 即生效。
 
 ---
 

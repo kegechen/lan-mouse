@@ -137,8 +137,14 @@ pub enum LayerShellCaptureCreationError {
 #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
 #[derive(Debug, Error)]
 pub enum X11InputCaptureCreationError {
-    #[error("X11 input capture is not yet implemented :(")]
-    NotImplemented,
+    #[error("failed to connect to X11 display: `{0}`")]
+    Connect(String),
+    #[error("X11 protocol error: `{0}`")]
+    Protocol(String),
+    #[error("XInput2 extension (>= 2.0) not available")]
+    NoXInput2,
+    #[error("io error: `{0}`")]
+    Io(#[from] std::io::Error),
 }
 
 #[cfg(target_os = "macos")]

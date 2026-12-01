@@ -23,6 +23,7 @@ tokio = { version = "1.32.0", features = [
     "rt",
     "sync",
     "signal",
+    "time",
 ] }
 once_cell = "1.19.0"
 async-trait = "0.1.81"
@@ -41,7 +42,8 @@ wayland-protocols = { version = "0.32.1", features = [
 wayland-protocols-wlr = { version = "0.3.1", features = [
     "client",
 ], optional = true }
-x11 = { version = "2.21.0", features = ["xlib", "xtest"], optional = true }
+x11rb = { version = "0.13", optional = true, features = ["randr", "xinput", "resource_manager"] }
+libc = { version = "0.2.148", optional = true }
 ashpd = { version = "0.10", default-features = false, features = [
     "tokio",
 ], optional = true }
@@ -73,5 +75,5 @@ layer_shell = [
     "dep:wayland-protocols",
     "dep:wayland-protocols-wlr",
 ]
-x11 = ["dep:x11"]
+x11 = ["dep:x11rb", "dep:libc"]
 libei = ["dep:reis", "dep:ashpd"]

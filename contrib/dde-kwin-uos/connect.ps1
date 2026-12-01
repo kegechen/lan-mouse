@@ -60,6 +60,12 @@
 .PARAMETER Stop
     停止两端 daemon 后退出。
 
+.PARAMETER Disconnect
+    只断开本次选中的这一台远端（-Remote / -Target 选择，缺省第 1 个），其它远端不受影响：
+    Windows 端让 daemon 停用这台的 client（不再抓取它那个方向的边缘）、停掉指向它的 clipsync，
+    再停这台远端自己的 lan-mouse + clipsync。与 -Stop 的区别：-Stop 会杀掉 Windows 本机唯一的
+    daemon，所有远端一起断。重新连回用不带 -Disconnect 的 connect.ps1。
+
 .PARAMETER ForgetSudo
     清除本远端已记住的 sudo 密码后退出（密码改了也会自动重新询问，一般不需要）。
 
@@ -90,7 +96,11 @@
 
 .EXAMPLE
     .\connect.ps1 -Stop
-    停掉两端 daemon。
+    停掉两端 daemon（Windows 本机 daemon 只有一个，所有远端一起断）。
+
+.EXAMPLE
+    .\connect.ps1 -Remote 192.168.40.66 -Disconnect
+    只断开 192.168.40.66 这一台（比如 top 方向那台），其它远端保持连接。
 
 .EXAMPLE
     .\connect.ps1 -Rebuild
@@ -115,6 +125,7 @@ param(
     [switch]$Force,
     [switch]$Rebuild,
     [switch]$Stop,
+    [switch]$Disconnect,
     [switch]$ForgetSudo,
     [Alias('h')]
     [switch]$Help
@@ -875,7 +886,9 @@ cd "$HOME/src/lan-mouse"
 # treeland_emulation：deepin V25 上键盘走 virtual-keyboard 协议；非 treeland 会话运行时自动退回 uinput
 # layer_shell_capture：只用来在屏幕边缘放被动 barrier（config 里 edge_return_only = true），
 #   Windows 光标被推到 UOS 朝 Windows 的那条边时把控制权交回 Windows；UOS 本身从不抓取/转发输入
-cargo install --locked --path . --no-default-features --features uinput_emulation,treeland_emulation,layer_shell_capture --force
+# x11_capture：X11 会话（Kylin V10 / UOS V20）上的被动边缘检测 + 跨屏边缘液体动画（纯 Rust x11rb，
+#   不依赖 libX11 开发包）；Wayland 会话走 layer_shell_capture，运行时按 WAYLAND_DISPLAY / DISPLAY 自动选
+cargo install --locked --path . --no-default-features --features uinput_emulation,treeland_emulation,layer_shell_capture,x11_capture --force
 
 echo "[8/8] deploy uos config"
 mkdir -p "$HOME/.config/lan-mouse"
@@ -1303,6 +1316,57 @@ function Stop-AllDaemons {
     Write-OK "已停止"
 }
 
+# 只断开本次选中的这一台远端；Windows 本机 daemon 只有一个，其它远端要继续用，所以不能杀它
+function Disconnect-OneRemote {
+    $ip = ($script:ResolvedTarget -replace '^.*@', '') -replace ':.*$', ''
+    Write-Step ("断开 " + $script:ResolvedTarget + "（" + $script:ResolvedDirection + "）")
+
+    # 1. Windows daemon 停用这台的 client。client 编号由 daemon 自己排，和 config.toml 里的书写顺序
+    #    不一定一致，所以先 list 再按 IP 找编号。没有 daemon 在跑时 `-f cli` 会临时起一个，没必要
+    if (Get-Process lan-mouse -ErrorAction SilentlyContinue) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $listing = ("list" | & $WinExe -f cli -c $WinCfg 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $id = $null
+            foreach ($m in [regex]::Matches($listing, 'client (\d+): [^\r\n]*?ips: \[([^\]]*)\]')) {
+                if (($m.Groups[2].Value -split '[,\s]+') -contains $ip) { $id = $m.Groups[1].Value; break }
+            }
+            if ($null -eq $id) {
+                Write-Warn2 "Windows daemon 里没找到 $ip 对应的 client（可能本来就没配 / 没激活）"
+            } else {
+                $after = ("deactivate $id`nlist" | & $WinExe -f cli -c $WinCfg 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                if ($after -match "client $id`: [^\r\n]*?active: false") {
+                    Write-OK "Windows 端已停用 client $id（$ip），不再抓取 $($script:ResolvedDirection) 方向的边缘"
+                } else {
+                    Write-Warn2 "停用 client $id 后状态不明，用 .\bin\lan-mouse.exe -f cli -c config.toml 再 list 确认"
+                }
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    } else {
+        Write-Sub "Windows lan-mouse 没在运行，无需停用 client"
+    }
+
+    # 2. Windows clipsync 只连一台远端：指向这台的才停（指向别的远端的不动）
+    $clip = Get-CimInstance Win32_Process -Filter "Name='clipsync.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*--connect ${ip}:*" }
+    if ($clip) {
+        $clip | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Write-OK "已停 Windows clipsync（原先连的是 $ip）"
+    }
+
+    # 3. 远端自己的 daemon；连不上（对方已关机/断网）不算失败，Windows 这边已经断了
+    try {
+        Invoke-Ssh "pkill -f 'cargo/bin/lan-mouse -d' 2>/dev/null; pkill -f 'cargo/bin/clipsync' 2>/dev/null; true" | Out-Null
+        Write-OK "已停远端 lan-mouse + clipsync"
+    } catch {
+        Write-Warn2 "远端 $($script:ResolvedTarget) 不可达，没能停它的 daemon（Windows 端已断开）"
+    }
+    Write-Sub "重新连回：.\connect.ps1 -Remote $ip"
+}
+
 # ============================== MAIN ==============================
 if ($Help) { Show-Help; return }
 
@@ -1378,6 +1442,7 @@ Write-Host ("  Lan Mouse 一键连接   target=" + $script:ResolvedTarget + "  d
 Write-Host ""
 
 if ($Stop) { Stop-AllDaemons; return }
+if ($Disconnect) { Disconnect-OneRemote; return }
 if ($ForgetSudo) {
     $c = Read-SudoCache
     if ($c.ContainsKey($script:ResolvedTarget)) {

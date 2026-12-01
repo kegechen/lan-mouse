@@ -76,6 +76,9 @@ libei_capture = ["input-event/libei", "input-capture/libei"]
 libei_emulation = ["input-event/libei", "input-emulation/libei"]
 wlroots_emulation = ["input-emulation/wlroots"]
 x11_emulation = ["input-emulation/x11", "edge-fx/x11"]
+# 只要 X11 上的边缘动画：edge-fx 用纯 Rust 的 x11rb，不依赖 libX11 / libXtst 开发包
+# （x11_capture 也已改用纯 Rust x11rb；只有 x11_emulation 依赖 C 库）
+edge_fx_x11 = ["edge-fx/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
 uinput_emulation = ["input-emulation/uinput"]
 treeland_emulation = ["input-emulation/treeland", "uinput_emulation"]
